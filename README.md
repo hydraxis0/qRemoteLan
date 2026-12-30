@@ -192,6 +192,7 @@ Thanks to the open-source projects and researchers whose work made this bridge p
 - **Redmoneydash** — for the initial PlayStation Portal **7.3.0** root proof-of-concept.
 - **[`milh0usec/psportal-6.0.0-root`](https://github.com/milh0usec/psportal-6.0.0-root)** — for building on qLiteOut with the 6.0.0/7.3.0 root/ADB work used during testing *(independent third-party project, not affiliated)*.
 - **[`ps5-payload-dev/sdk`](https://github.com/ps5-payload-dev/sdk)** (and **`john-tornblom`** / contributors) — for the open-source PS5 payload SDK and toolchain.
+- **[`chiaki-ng/chiaki-ng`](https://github.com/chiaki-ng/chiaki-ng)** (**[`streetpea`](https://github.com/streetpea)** & Chiaki contributors) — for the open-source Remote Play knowledge and protocol research that helped make understanding PlayStation Remote Play possible.
 - **[Frida](https://frida.re/)** & **[`frida-java-bridge`](https://github.com/frida/frida-java-bridge)** — for the dynamic instrumentation toolkit.
 
 ---
