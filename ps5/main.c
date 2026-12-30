@@ -1,0 +1,1339 @@
+// qremotelan.elf — qRemoteLan native LAN DWC Remote Play bridge for PS Portal on a homebrew-enabled PS5.
+//
+// WHAT IT DOES
+//   1. Patches SceRemotePlay in memory so the DWC `init` with RP-SupportCmd >= 110000
+//      (sent by a PlayStation Portal) is not rejected with 80108b26.
+//      Byte patch at module_base + 0x4320a:
+//          original: 75 1f 83 bb 58 04   (jne +0x1f; cmp dword [rbx+0x458], 6 ...)
+//          patched : eb 1f 90 90 90 90   (jmp short +0x1f  -> skips the SupportCmd gate)
+//      NOTE: this patch lives in RAM; re-apply it after a PS5 reboot or if
+//      SceRemotePlay restarts. The web UI has a "Re-apply patch" button.
+//   2. Writes the Portal's DWC registration into the PS5 Remote Play registration
+//      store via PS5 syscall 0x214 (persistent across reboots):
+//          slot base = 0x41000000 + (slot << 16)
+//            +0x200  dword  registkey (e.g. 0xa1b2c3d4)
+//            +0x300  16 B   RP-Key (from the Portal's data.bin)
+//            +0x400  dword  client type = 7 (DWC)
+//
+// HTTP on 0.0.0.0:19100 (editable with --port N)
+//   GET /                        Web UI (status + apply + download data.bin)
+//   GET /ping                    "pong"
+//   GET /status                  JSON status (pid, base, patched, slot, keys, name, mac, duid)
+//   GET /profile                 JSON console identity (name, mac, duid, keys)
+//   GET /data.bin                download generated Qmaster data.bin (643 B TLV)
+//   GET /gen                     generate new random registkey+RP-Key into NVS
+//   GET /apply?registkey=..&rpkey=..[&slot=N]   write NVS records + patch code
+//   GET /patch                   re-apply code patch only
+//   GET /undo                    restore the original 6 bytes at +0x4320a
+//
+// Console name/MAC: queried from the PS5's own DDP responder (UDP 9302 "SRCH",
+// host-name/host-id), with getifaddrs()/gethostname() as fallbacks. The
+// generated data.bin uses the DWC slot keys (or generates and writes random
+// ones if there is none) plus a 64-char DUID derived from the MAC (override
+// with /data.bin?duid=..., ?name=..., ?mac=...).
+//
+// Config auto-apply: if /data/qremotelan.conf exists, lines
+//   registkey=a1b2c3d4
+//   rpkey=<32 hex chars>
+//   slot=2            (optional)
+// are applied on startup (plus the code patch).
+//
+// Local only: listens on the LAN of the PS5; makes no outbound connections.
+
+#define _GNU_SOURCE
+#include <arpa/inet.h>
+#include <ctype.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <net/if.h>
+#include <net/if_dl.h>
+#include <ifaddrs.h>
+#include <netinet/in.h>
+#include <signal.h>
+#include <stdarg.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/sysctl.h>
+#include <sys/time.h>
+#include <sys/types.h>
+#include <sys/user.h>
+#include <time.h>
+#include <unistd.h>
+
+#include <ps5/kernel.h>
+#include <ps5/mdbg.h>
+
+#define EN_PORT_DEFAULT 19100
+#define EN_CONF_PATH "/data/qremotelan.conf"
+#define EN_LOG_PATH  "/data/qremotelan.log"
+
+#define RP_COMM "SceRemotePlay"
+#define MAIN_TEXT_SIZE 0x46c000ULL
+#define OFF_GATE 0x4320aULL
+static const unsigned char GATE_ORIG[6]  = {0x75, 0x1f, 0x83, 0xbb, 0x58, 0x04};
+static const unsigned char GATE_PATCH[6] = {0xeb, 0x1f, 0x90, 0x90, 0x90, 0x90};
+
+#define NVS_BANK 0x41000000ULL
+#define NVS_OFF_KEY  0x200ULL   // dword registkey
+#define NVS_OFF_RPK  0x300ULL   // 16 B  RP-Key
+#define NVS_OFF_TYPE 0x400ULL   // dword client type (7 = DWC)
+#define NVS_SLOTS 32
+
+// ------------------------------------------------------------------ logging
+static FILE *g_log;
+static void logmsg(const char *fmt, ...) {
+  if (!g_log) return;
+  char line[1024];
+  va_list ap;
+  va_start(ap, fmt);
+  vsnprintf(line, sizeof(line), fmt, ap);
+  va_end(ap);
+  fprintf(g_log, "%s", line);
+  fflush(g_log);
+}
+
+// ------------------------------------------------------------------ sbuf
+struct sbuf { char *p; size_t len; size_t cap; };
+static void sb_init(struct sbuf *b) {
+  b->cap = 4096; b->len = 0; b->p = (char *)malloc(b->cap);
+  if (b->p) b->p[0] = 0;
+}
+static void sb_free(struct sbuf *b) { free(b->p); b->p = NULL; b->len = b->cap = 0; }
+static void sb_reserve(struct sbuf *b, size_t extra) {
+  if (!b->p) return;
+  if (b->len + extra + 1 <= b->cap) return;
+  size_t nc = b->cap;
+  while (nc < b->len + extra + 1) nc *= 2;
+  char *np = (char *)realloc(b->p, nc);
+  if (!np) return;
+  b->p = np; b->cap = nc;
+}
+static void sb_addf(struct sbuf *b, const char *fmt, ...) {
+  if (!b->p) return;
+  va_list ap, ap2;
+  va_start(ap, fmt); va_copy(ap2, ap);
+  int n = vsnprintf(NULL, 0, fmt, ap);
+  va_end(ap);
+  if (n < 0) { va_end(ap2); return; }
+  sb_reserve(b, (size_t)n);
+  vsnprintf(b->p + b->len, b->cap - b->len, fmt, ap2);
+  va_end(ap2);
+  b->len += (size_t)n;
+}
+static void sb_add_hex(struct sbuf *b, const unsigned char *d, size_t n) {
+  static const char hx[] = "0123456789abcdef";
+  for (size_t i = 0; i < n; i++) sb_addf(b, "%c%c", hx[d[i] >> 4], hx[d[i] & 15]);
+}
+
+// ------------------------------------------------------------------ tiny HTTP
+static void send_all(int fd, const char *data, size_t len) {
+  while (len > 0) {
+    ssize_t n = send(fd, data, len, 0);
+    if (n <= 0) { if (n < 0 && errno == EINTR) continue; break; }
+    data += n; len -= (size_t)n;
+  }
+}
+static void send_simple(int fd, int code, const char *ctype, const char *body) {
+  size_t blen = body ? strlen(body) : 0;
+  char hdr[512];
+  int hlen = snprintf(hdr, sizeof(hdr),
+      "HTTP/1.1 %d %s\r\nContent-Type: %s\r\nContent-Length: %zu\r\n"
+      "Connection: close\r\nCache-Control: no-store\r\n\r\n",
+      code, code == 200 ? "OK" : (code == 404 ? "Not Found" : "Bad Request"),
+      ctype, blen);
+  send_all(fd, hdr, (size_t)hlen);
+  if (blen) send_all(fd, body, blen);
+}
+static void send_sbuf(int fd, struct sbuf *b) {
+  char hdr[512];
+  int hlen = snprintf(hdr, sizeof(hdr),
+      "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: %zu\r\n"
+      "Connection: close\r\nCache-Control: no-store\r\n\r\n", b->len);
+  send_all(fd, hdr, (size_t)hlen);
+  send_all(fd, b->p, b->len);
+}
+
+// ------------------------------------------------------------------ helpers
+static int hexval(int c) {
+  if (c >= '0' && c <= '9') return c - '0';
+  if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+  if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+  return -1;
+}
+static void url_decode(const char *in, char *out, size_t outsz) {
+  size_t o = 0;
+  if (!outsz) return;
+  for (size_t i = 0; in && in[i] && o + 1 < outsz; i++) {
+    if (in[i] == '+') out[o++] = ' ';
+    else if (in[i] == '%' && in[i + 1] && in[i + 2]) {
+      int h = hexval((unsigned char)in[i + 1]), l = hexval((unsigned char)in[i + 2]);
+      if (h >= 0 && l >= 0) { out[o++] = (char)((h << 4) | l); i += 2; }
+      else out[o++] = in[i];
+    } else out[o++] = in[i];
+  }
+  out[o] = 0;
+}
+static int get_param(const char *query, const char *key, char *out, size_t outsz) {
+  if (!query) return 0;
+  size_t klen = strlen(key);
+  const char *p = query;
+  while (*p) {
+    const char *amp = strchr(p, '&');
+    size_t seglen = amp ? (size_t)(amp - p) : strlen(p);
+    if (seglen > klen && !strncmp(p, key, klen) && p[klen] == '=') {
+      char raw[2048];
+      size_t vlen = seglen - klen - 1;
+      if (vlen >= sizeof(raw)) vlen = sizeof(raw) - 1;
+      memcpy(raw, p + klen + 1, vlen);
+      raw[vlen] = 0;
+      url_decode(raw, out, outsz);
+      return 1;
+    }
+    if (!amp) break;
+    p = amp + 1;
+  }
+  return 0;
+}
+static int hexdecode_local(const char *s, unsigned char *out, int max) {
+  int n = 0;
+  while (s && *s && n < max) {
+    while (*s == ' ' || *s == ':' || *s == '-') s++;
+    int hi = hexval((unsigned char)*s++); if (hi < 0) break;
+    int lo = hexval((unsigned char)*s++); if (lo < 0) break;
+    out[n++] = (unsigned char)((hi << 4) | lo);
+  }
+  return n;
+}
+
+// ------------------------------------------------------------------ syscalls
+static long raw_syscall6c(long nr, long a1, long a2, long a3, long a4, long a5, long a6, int *errp) {
+  register long rax asm("rax") = nr;
+  register long rdi asm("rdi") = a1;
+  register long rsi asm("rsi") = a2;
+  register long rdx asm("rdx") = a3;
+  register long r10 asm("r10") = a4;
+  register long r8  asm("r8")  = a5;
+  register long r9  asm("r9")  = a6;
+  unsigned char cf = 0;
+  asm volatile("syscall" : "+r"(rax), "=@ccc"(cf)
+               : "r"(rdi), "r"(rsi), "r"(rdx), "r"(r10), "r"(r8), "r"(r9)
+               : "rcx", "r11", "memory");
+  if (cf) { if (errp) *errp = (int)rax; return -1; }
+  if (errp) *errp = 0;
+  return rax;
+}
+
+// ------------------------------------------------------------------ process / memory
+static pid_t find_proc_pid(const char *comm) {
+  int mib[4] = {1, 14, 8, 0}; // CTL_KERN, KERN_PROC, KERN_PROC_PROC, 0
+  size_t size = 0;
+  if (sysctl(mib, 4, NULL, &size, NULL, 0) || size == 0) return -1;
+  void *buf = malloc(size);
+  if (!buf) return -1;
+  if (sysctl(mib, 4, buf, &size, NULL, 0)) { free(buf); return -1; }
+  pid_t found = -1;
+  unsigned char *p = (unsigned char *)buf, *end = p + size;
+  while (p + 4 <= end) {
+    int ssize = *(int *)p;
+    if (ssize <= 0 || p + (unsigned)ssize > end) break;
+    struct kinfo_proc *ki = (struct kinfo_proc *)p;
+    if (!strcmp(ki->ki_comm, comm)) { found = ki->ki_pid; break; }
+    p += ssize;
+  }
+  free(buf);
+  return found;
+}
+
+static uintptr_t proc_module_base(pid_t pid) {
+  int mib[4] = {1, 14, 32, 0}; // CTL_KERN, KERN_PROC, KERN_PROC_VMMAP, pid
+  mib[3] = (int)pid;
+  size_t size = 0;
+  if (sysctl(mib, 4, NULL, &size, NULL, 0) || size == 0) return 0;
+  void *buf = malloc(size);
+  if (!buf) return 0;
+  if (sysctl(mib, 4, buf, &size, NULL, 0)) { free(buf); return 0; }
+  uintptr_t base = 0;
+  unsigned char *p = (unsigned char *)buf, *end = p + size;
+  while (p + 4 <= end) {
+    struct kinfo_vmentry *kv = (struct kinfo_vmentry *)p;
+    int ss = kv->kve_structsize;
+    if (ss <= 0 || p + ss > end) break;
+    int prot = kv->kve_protection;
+    uintptr_t st = (uintptr_t)kv->kve_start;
+    uintptr_t en = (uintptr_t)kv->kve_end;
+    if ((prot & 4) && !(prot & 1) && (en - st) == MAIN_TEXT_SIZE) { base = st; break; }
+    p += ss;
+  }
+  free(buf);
+  return base;
+}
+
+static int read_mem(pid_t pid, uintptr_t addr, void *buf, size_t len) {
+  errno = 0;
+  int rc = kernel_proc_copyout(pid, (intptr_t)addr, buf, len);
+  if (rc == 0) return 0;
+  errno = 0;
+  long mrc = mdbg_copyout(pid, (intptr_t)addr, buf, len);
+  return mrc == 0 ? 0 : -1;
+}
+
+static int write_mem(pid_t pid, uintptr_t addr, const void *buf, size_t len) {
+  errno = 0;
+  int rc = kernel_proc_copyin(pid, buf, (intptr_t)addr, len);
+  if (rc == 0) return 0;
+  // fallback: elevated mdbg_copyin (usually EPERM; included for completeness)
+  pid_t me = getpid();
+  uint64_t myauth = kernel_get_ucred_authid(me);
+  uint8_t mycaps[16] = {0}, full[16];
+  kernel_get_ucred_caps(me, mycaps);
+  memset(full, 0xff, sizeof(full));
+  int ok = -1;
+  if (kernel_set_ucred_authid(me, 0x4800000000010003ULL) == 0 &&
+      kernel_set_ucred_caps(me, full) == 0) {
+    int prot = kernel_get_vmem_protection(pid, (intptr_t)addr, len);
+    int changed = 0;
+    if (prot >= 0 && kernel_set_vmem_protection(pid, (intptr_t)addr, len, prot | 3) == 0) changed = 1;
+    errno = 0;
+    ok = mdbg_copyin(pid, buf, (intptr_t)addr, len) == 0 ? 0 : -1;
+    if (changed) kernel_set_vmem_protection(pid, (intptr_t)addr, len, prot);
+    kernel_set_ucred_authid(me, myauth);
+    kernel_set_ucred_caps(me, mycaps);
+  }
+  return ok;
+}
+
+// ------------------------------------------------------------------ PS5 syscall 0x214 store
+static long nvs_call(int op, unsigned long long addr, void *buf, long len) {
+  uint32_t status = 0;
+  int e = 0;
+  errno = 0;
+  long r = raw_syscall6c(0x214, op, (long)addr, (long)&status, (long)buf, len, 0, &e);
+  if (r < 0) {
+    pid_t me = getpid();
+    uint64_t myauth = kernel_get_ucred_authid(me);
+    uint8_t mycaps[16] = {0}, full[16];
+    kernel_get_ucred_caps(me, mycaps);
+    memset(full, 0xff, sizeof(full));
+    if (kernel_set_ucred_authid(me, 0x4800000000010003ULL) == 0 &&
+        kernel_set_ucred_caps(me, full) == 0) {
+      status = 0; e = 0;
+      r = raw_syscall6c(0x214, op, (long)addr, (long)&status, (long)buf, len, 0, &e);
+    }
+    kernel_set_ucred_authid(me, myauth);
+    kernel_set_ucred_caps(me, mycaps);
+  }
+  return r;
+}
+static int nvs_read_dword(unsigned long long addr, uint32_t *outv) {
+  uint32_t b = 0;
+  long r = nvs_call(2, addr, &b, 4);
+  if (r < 0) return -1;
+  *outv = b;
+  return 0;
+}
+static int nvs_write_dword(unsigned long long addr, uint32_t v) {
+  uint32_t b = v;
+  long r = nvs_call(1, addr, &b, 4);
+  return r < 0 ? -1 : 0;
+}
+static int nvs_read_blob16(unsigned long long addr, unsigned char out[16]) {
+  memset(out, 0, 16);
+  long r = nvs_call(6, addr, out, 16);
+  return r < 0 ? -1 : 0;
+}
+static int nvs_write_blob16(unsigned long long addr, const unsigned char in[16]) {
+  unsigned char b[16];
+  memcpy(b, in, 16);
+  long r = nvs_call(5, addr, b, 16);
+  return r < 0 ? -1 : 0;
+}
+
+// ------------------------------------------------------------------ gate patch
+struct patch_state { pid_t pid; uintptr_t base; int found; int patched; int orig; char bytes[32]; };
+static void get_patch_state(struct patch_state *st) {
+  memset(st, 0, sizeof(*st));
+  st->pid = find_proc_pid(RP_COMM);
+  if (st->pid < 0) return;
+  st->base = proc_module_base(st->pid);
+  if (!st->base) return;
+  st->found = 1;
+  unsigned char b[6] = {0};
+  if (read_mem(st->pid, st->base + OFF_GATE, b, 6) != 0) return;
+  for (int i = 0; i < 6; i++) snprintf(st->bytes + i * 2, 3, "%02x", b[i]);
+  st->patched = !memcmp(b, GATE_PATCH, 6);
+  st->orig = !memcmp(b, GATE_ORIG, 6);
+}
+static int apply_patch(int *was_already) {
+  struct patch_state st;
+  if (was_already) *was_already = 0;
+  get_patch_state(&st);
+  if (!st.found) { logmsg("patch: %s not found\n", RP_COMM); return -1; }
+  if (st.patched) { if (was_already) *was_already = 1; return 0; }
+  if (!st.orig) { logmsg("patch: unexpected gate bytes %s at 0x%llx\n", st.bytes, (unsigned long long)(st.base + OFF_GATE)); return -2; }
+  if (write_mem(st.pid, st.base + OFF_GATE, GATE_PATCH, 6) != 0) { logmsg("patch: write failed\n"); return -3; }
+  unsigned char chk[6] = {0};
+  if (read_mem(st.pid, st.base + OFF_GATE, chk, 6) != 0 || memcmp(chk, GATE_PATCH, 6)) {
+    logmsg("patch: verify failed\n");
+    return -4;
+  }
+  logmsg("patch: applied at 0x%llx (pid %d)\n", (unsigned long long)(st.base + OFF_GATE), (int)st.pid);
+  return 0;
+}
+static int undo_patch(void) {
+  struct patch_state st;
+  get_patch_state(&st);
+  if (!st.found) return -1;
+  if (st.orig) return 0;
+  if (!st.patched) return -2;
+  if (write_mem(st.pid, st.base + OFF_GATE, GATE_ORIG, 6) != 0) return -3;
+  logmsg("patch: reverted\n");
+  return 0;
+}
+
+// ------------------------------------------------------------------ NVS record
+struct nvs_state {
+  int slot;            // 1..32 (0 = none/bad)
+  int found;           // read ok
+  uint32_t key;        // +0x200
+  uint32_t type;       // +0x400
+  unsigned char rpkey[16]; // +0x300
+  int read_ok;
+};
+static int read_slot(int slot, struct nvs_state *st) {
+  memset(st, 0, sizeof(*st));
+  st->slot = slot;
+  uint64_t base = NVS_BANK + ((uint64_t)slot << 16);
+  uint32_t k = 0, t = 0;
+  unsigned char rp[16] = {0};
+  if (nvs_read_dword(NVS_BANK + NVS_OFF_KEY + ((uint64_t)slot << 16), &k) != 0) return -1;
+  if (nvs_read_dword(NVS_BANK + NVS_OFF_TYPE + ((uint64_t)slot << 16), &t) != 0) return -1;
+  if (nvs_read_blob16(NVS_BANK + NVS_OFF_RPK + ((uint64_t)slot << 16), rp) != 0) return -1;
+  (void)base;
+  st->key = k; st->type = t; memcpy(st->rpkey, rp, 16);
+  st->found = 1; st->read_ok = 1;
+  return 0;
+}
+// Returns slot (1..32) with type==7 if any; otherwise first empty slot; 0 if none.
+static int detect_dwc_slot(int *is_existing) {
+  int empty = 0;
+  if (is_existing) *is_existing = 0;
+  for (int s = 1; s <= NVS_SLOTS; s++) {
+    uint32_t k = 0, t = 0;
+    if (nvs_read_dword(NVS_BANK + NVS_OFF_KEY + ((uint64_t)s << 16), &k) != 0) continue;
+    if (nvs_read_dword(NVS_BANK + NVS_OFF_TYPE + ((uint64_t)s << 16), &t) != 0) continue;
+    if (t == 7) { if (is_existing) *is_existing = 1; return s; }
+    if (!empty && k == 0xffffffffu) empty = s;
+  }
+  return empty;
+}
+
+// Parse registkey string into the dword stored in the PS5 record.
+// Accepts:
+//   - 8-char hex string as stored in the Portal's data.bin, e.g. "a1b2c3d4" -> 0xa1b2c3d4
+//   - 16 hex chars that hex-decode to such an 8-char string, e.g. "6131623263336434"
+static int parse_registkey(const char *in, uint32_t *out) {
+  char buf[32]; int n = 0;
+  for (const char *p = in; p && *p && n < (int)sizeof(buf) - 1; p++)
+    if (!isspace((unsigned char)*p) && *p != ':' && *p != '-') buf[n++] = *p;
+  buf[n] = 0;
+  char s8[9] = {0};
+  if (n == 8) memcpy(s8, buf, 8);
+  else if (n == 16) {
+    unsigned char b[8];
+    if (hexdecode_local(buf, b, 8) != 8) return -1;
+    memcpy(s8, b, 8);
+  } else return -1;
+  s8[8] = 0;
+  for (int i = 0; i < 8; i++) if (hexval((unsigned char)s8[i]) < 0) return -1;
+  *out = (uint32_t)strtoul(s8, NULL, 16);
+  return 0;
+}
+static int parse_rpkey(const char *in, unsigned char out[16]) {
+  unsigned char b[16];
+  int n = hexdecode_local(in, b, 16);
+  if (n != 16) return -1;
+  memcpy(out, b, 16);
+  return 0;
+}
+
+// Write key/rpkey/type into slot. If slot<=0, auto-detect. Returns slot or -1.
+static int apply_nvs(uint32_t registkey, const unsigned char rpkey[16], int slot_req) {
+  int slot = slot_req;
+  if (slot <= 0) {
+    int existing = 0;
+    slot = detect_dwc_slot(&existing);
+    if (slot == 0) return -1;
+  }
+  if (slot < 1 || slot > NVS_SLOTS) return -1;
+  uint64_t sb = NVS_BANK + ((uint64_t)slot << 16);
+  if (nvs_write_dword(sb + NVS_OFF_KEY, registkey) != 0) return -1;
+  if (nvs_write_blob16(sb + NVS_OFF_RPK, rpkey) != 0) return -1;
+  if (nvs_write_dword(sb + NVS_OFF_TYPE, 7) != 0) return -1;
+  logmsg("nvs: slot %d key=0x%08x rpkey=%02x%02x.. type=7\n", slot, registkey, rpkey[0], rpkey[1]);
+  return slot;
+}
+
+// ------------------------------------------------------------------ console identity (DDP + fallbacks)
+// We want the same host-id/host-name that the PS5 announces over DDP, because
+// those are what the Portal sees when it searches for the console:
+//   HTTP/1.1 200 Ok
+//   host-id:AABBCCDDEEFF
+//   host-type:PS5
+//   host-name:PS5-001
+//   ...
+// Primary source: send a DDP "SRCH" to the local DDP responder (SceRemotePlay,
+// UDP 9302) and parse its answer. Fallbacks: getifaddrs() for a MAC and
+// gethostname() for the console name.
+struct console_ident {
+  int valid;
+  char name[128];
+  char mac[13];          // 12 lowercase hex chars
+  char name_src[16];
+  char mac_src[16];
+  char iface[32];
+};
+static struct console_ident g_ident;
+
+static int hexchar_ok(int c) {
+  return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+}
+static int norm_mac_str(const char *in, char out[13]) {
+  int n = 0;
+  for (const char *p = in; p && *p && n < 12; p++) {
+    if (*p == ':' || *p == '-' || *p == ' ') continue;
+    if (!hexchar_ok((unsigned char)*p)) return -1;
+    out[n++] = (char)tolower((unsigned char)*p);
+  }
+  if (n != 12) return -1;
+  out[12] = 0;
+  return 0;
+}
+static void sanitize_name(const char *in, char *out, size_t outsz) {
+  size_t o = 0;
+  if (!outsz) return;
+  for (const unsigned char *p = (const unsigned char *)in; p && *p && o + 1 < outsz; p++) {
+    unsigned char c = *p;
+    if (c < 0x20 || c == 0x7f) continue;
+    if (c == '"' || c == '\\') continue;
+    out[o++] = (char)c;
+  }
+  out[o] = 0;
+  while (o > 0 && out[o - 1] == ' ') out[--o] = 0;
+}
+static int extract_hdr(const char *buf, const char *key, char *out, size_t outsz) {
+  const char *p = strstr(buf, key);
+  if (!p) return -1;
+  p += strlen(key);
+  while (*p == ' ' || *p == '\t') p++;
+  size_t o = 0;
+  while (*p && *p != '\r' && *p != '\n' && o + 1 < outsz) out[o++] = *p++;
+  out[o] = 0;
+  return o > 0 ? 0 : -1;
+}
+static int ddp_get_ident(char *name, size_t namesz, char *mac, size_t macsz) {
+  static const char q[] = "SRCH * HTTP/1.1\r\ndevice-discovery-protocol-version:00030010\r\n\r\n";
+  int fd = socket(AF_INET, SOCK_DGRAM, 0);
+  if (fd < 0) return -1;
+  int one = 1;
+  setsockopt(fd, SOL_SOCKET, SO_BROADCAST, &one, sizeof(one));
+  struct timeval tv; tv.tv_sec = 0; tv.tv_usec = 250000;
+  setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+  int got_name = 0, got_mac = 0;
+  for (int attempt = 0; attempt < 2 && !(got_name && got_mac); attempt++) {
+    struct sockaddr_in dst; memset(&dst, 0, sizeof(dst));
+    dst.sin_family = AF_INET; dst.sin_port = htons(9302);
+    dst.sin_addr.s_addr = attempt == 0 ? htonl(INADDR_LOOPBACK) : htonl(INADDR_BROADCAST);
+    sendto(fd, q, sizeof(q) - 1, 0, (struct sockaddr *)&dst, sizeof(dst));
+    char buf[1024];
+    for (int tries = 0; tries < 2; tries++) {
+      ssize_t n = recvfrom(fd, buf, sizeof(buf) - 1, 0, NULL, NULL);
+      if (n <= 0) break;
+      buf[n] = 0;
+      if (!strstr(buf, "HTTP/1.1 200")) continue;
+      char v[160];
+      if (!got_name && extract_hdr(buf, "host-name:", v, sizeof(v)) == 0) {
+        char tmp[128]; sanitize_name(v, tmp, sizeof(tmp));
+        if (tmp[0]) { snprintf(name, namesz, "%s", tmp); got_name = 1; snprintf(g_ident.name_src, sizeof(g_ident.name_src), "ddp"); }
+      }
+      if (!got_mac && extract_hdr(buf, "host-id:", v, sizeof(v)) == 0) {
+        char m[13];
+        if (norm_mac_str(v, m) == 0) { snprintf(mac, macsz, "%s", m); got_mac = 1; snprintf(g_ident.mac_src, sizeof(g_ident.mac_src), "ddp"); }
+      }
+      if (got_name && got_mac) break;
+    }
+  }
+  close(fd);
+  return (got_name || got_mac) ? 0 : -1;
+}
+static void ifaddrs_mac(char *out_mac, size_t outsz, char *out_if, size_t ifsz) {
+  struct ifaddrs *ifa0 = NULL, *ifa;
+  if (getifaddrs(&ifa0) != 0) return;
+  char best_if[32] = {0};
+  for (ifa = ifa0; ifa; ifa = ifa->ifa_next) {
+    if (!ifa->ifa_addr) continue;
+    if (ifa->ifa_addr->sa_family == AF_INET) {
+      struct sockaddr_in *sin = (struct sockaddr_in *)ifa->ifa_addr;
+      if ((ntohl(sin->sin_addr.s_addr) >> 24) == 127) continue;
+      snprintf(best_if, sizeof(best_if), "%s", ifa->ifa_name ? ifa->ifa_name : "");
+      break;
+    }
+  }
+  int best_score = -1;
+  for (ifa = ifa0; ifa; ifa = ifa->ifa_next) {
+    if (!ifa->ifa_addr || ifa->ifa_addr->sa_family != AF_LINK) continue;
+    struct sockaddr_dl *sdl = (struct sockaddr_dl *)ifa->ifa_addr;
+    if (sdl->sdl_alen != 6) continue;
+    const unsigned char *ll = (const unsigned char *)LLADDR(sdl);
+    char mac[13]; static const char hx[] = "0123456789abcdef";
+    for (int i = 0; i < 6; i++) { mac[i * 2] = hx[ll[i] >> 4]; mac[i * 2 + 1] = hx[ll[i] & 15]; }
+    mac[12] = 0;
+    int score = 0;
+    if (ifa->ifa_name && best_if[0] && !strcmp(ifa->ifa_name, best_if)) score = 3;
+    else if (ifa->ifa_name && (!strcmp(ifa->ifa_name, "eth0") || !strcmp(ifa->ifa_name, "wlan0") || !strcmp(ifa->ifa_name, "wlan1"))) score = 2;
+    else if (ifa->ifa_name && strcmp(ifa->ifa_name, "lo0")) score = 1;
+    if (score > best_score) {
+      best_score = score;
+      snprintf(out_mac, outsz, "%s", mac);
+      snprintf(out_if, ifsz, "%s", ifa->ifa_name ? ifa->ifa_name : "");
+    }
+  }
+  freeifaddrs(ifa0);
+}
+static void ensure_identity(int refresh) {
+  if (g_ident.valid && !refresh) return;
+  memset(&g_ident, 0, sizeof(g_ident));
+  ddp_get_ident(g_ident.name, sizeof(g_ident.name), g_ident.mac, sizeof(g_ident.mac));
+  if (!g_ident.name[0]) {
+    char hn[128] = {0};
+    if (gethostname(hn, sizeof(hn) - 1) == 0 && hn[0]) {
+      sanitize_name(hn, g_ident.name, sizeof(g_ident.name));
+      if (g_ident.name[0]) snprintf(g_ident.name_src, sizeof(g_ident.name_src), "hostname");
+    }
+  }
+  if (!g_ident.name[0]) {
+    snprintf(g_ident.name, sizeof(g_ident.name), "PS5");
+    snprintf(g_ident.name_src, sizeof(g_ident.name_src), "default");
+  }
+  if (!g_ident.mac[0]) {
+    ifaddrs_mac(g_ident.mac, sizeof(g_ident.mac), g_ident.iface, sizeof(g_ident.iface));
+    if (g_ident.mac[0]) snprintf(g_ident.mac_src, sizeof(g_ident.mac_src), "ifaddrs");
+    else { snprintf(g_ident.mac, sizeof(g_ident.mac), "000000000000"); snprintf(g_ident.mac_src, sizeof(g_ident.mac_src), "default"); }
+  }
+  g_ident.valid = 1;
+  logmsg("identity: name='%s'(%s) mac=%s(%s%s%s)\n", g_ident.name, g_ident.name_src,
+         g_ident.mac, g_ident.mac_src, g_ident.iface[0] ? "/" : "", g_ident.iface);
+}
+
+// ------------------------------------------------------------------ data.bin generator
+// Builds the 643-byte Qmaster files/data.bin TLV (verified against
+// libremoteplay.so 7.3.0):
+//   tag1 (0x1a2 B): AP-Bssid "12345", AP-Name "PS5", PS5-Mac 12 hex,
+//                   PS5-RegistKey 8 ASCII hex, PS5-Nickname, RP-KeyType 2,
+//                   RP-Key 16 B, DUID 64 ASCII.
+//   tags 2..11: defaults; end marker 0xffffffff 0.
+// Default DUID (64 chars, printable): "00000007000b0070" + MAC(12 hex, upper)
+// + "0000" + 32 zeros. Can be overridden with ?duid= (64 printable chars).
+static void build_duid(const char *mac, char out[65]) {
+  char m[13];
+  for (int i = 0; i < 12; i++) {
+    char c = (mac && mac[i]) ? mac[i] : '0';
+    if (c >= 'a' && c <= 'f') c = (char)(c - 'a' + 'A');
+    m[i] = c;
+  }
+  m[12] = 0;
+  memset(out, '0', 64);
+  out[64] = 0;
+  memcpy(out, "00000007000b0070", 16);
+  memcpy(out + 16, m, 12);
+}
+static void put_u32le(unsigned char **pp, uint32_t v) {
+  unsigned char *p = *pp;
+  p[0] = (unsigned char)(v & 255);
+  p[1] = (unsigned char)((v >> 8) & 255);
+  p[2] = (unsigned char)((v >> 16) & 255);
+  p[3] = (unsigned char)((v >> 24) & 255);
+  *pp = p + 4;
+}
+static size_t build_data_bin(unsigned char out[0x283], const char *name, const char *mac,
+                             uint32_t registkey, const unsigned char rpkey[16],
+                             const char duid[64]) {
+  unsigned char *p = out;
+  put_u32le(&p, 1); put_u32le(&p, 0x1a2);
+  unsigned char *t1 = p; p += 0x1a2; memset(t1, 0, 0x1a2);
+  memcpy(t1 + 0x21, "12345", 5);
+  memcpy(t1 + 0x82, "PS5", 3);
+  for (int i = 0; i < 12; i++) {
+    char c = (mac && mac[i]) ? mac[i] : '0';
+    if (c >= 'A' && c <= 'F') c = (char)(c - 'A' + 'a');
+    t1[0xbf + i] = (unsigned char)c;
+  }
+  char rks[9];
+  snprintf(rks, sizeof(rks), "%08x", registkey);
+  memcpy(t1 + 0xcb, rks, 8);
+  size_t nl = name ? strlen(name) : 0;
+  if (nl > 0x7c) nl = 0x7c;
+  if (nl) memcpy(t1 + 0xd3, name, nl);
+  t1[0x150] = 2;
+  memcpy(t1 + 0x151, rpkey, 16);
+  memcpy(t1 + 0x161, duid, 64);
+  put_u32le(&p, 2); put_u32le(&p, 1); *p++ = 0;
+  put_u32le(&p, 3); put_u32le(&p, 8); put_u32le(&p, 1); put_u32le(&p, 1);
+  put_u32le(&p, 4); put_u32le(&p, 0xc); put_u32le(&p, 0); put_u32le(&p, 2); put_u32le(&p, 1);
+  put_u32le(&p, 5); put_u32le(&p, 4); put_u32le(&p, 1);
+  put_u32le(&p, 6); put_u32le(&p, 0x34); memset(p, 0, 0x34); p += 0x34;
+  put_u32le(&p, 7); put_u32le(&p, 8); put_u32le(&p, 0); put_u32le(&p, 0);
+  put_u32le(&p, 8); put_u32le(&p, 0x10); put_u32le(&p, 3000); put_u32le(&p, 3000); put_u32le(&p, 3000); put_u32le(&p, 0);
+  put_u32le(&p, 9); put_u32le(&p, 8); put_u32le(&p, 0); put_u32le(&p, 0);
+  put_u32le(&p, 10); put_u32le(&p, 4); put_u32le(&p, 0);
+  put_u32le(&p, 11); put_u32le(&p, 0x10); memset(p, 0, 0x10); p += 0x10;
+  put_u32le(&p, 0xffffffffu); put_u32le(&p, 0);
+  return (size_t)(p - out);
+}
+static int rand_bytes(unsigned char *out, size_t n) {
+  int fd = open("/dev/urandom", O_RDONLY);
+  if (fd >= 0) {
+    size_t got = 0;
+    while (got < n) {
+      ssize_t r = read(fd, out + got, n - got);
+      if (r <= 0) break;
+      got += (size_t)r;
+    }
+    close(fd);
+    if (got == n) return 0;
+  }
+  uint64_t s = (uint64_t)time(NULL) ^ ((uint64_t)getpid() << 16) ^ (uint64_t)(uintptr_t)out ^ (uint64_t)clock();
+  for (size_t i = 0; i < n; i++) {
+    s = s * 6364136223846793005ULL + 1442695040888963407ULL;
+    out[i] = (unsigned char)(s >> 33);
+  }
+  return 0;
+}
+static int gen_keys(uint32_t *key, unsigned char rpkey[16]) {
+  for (int t = 0; t < 8; t++) {
+    unsigned char b[4];
+    rand_bytes(b, 4);
+    uint32_t k = ((uint32_t)b[0] << 24) | ((uint32_t)b[1] << 16) | ((uint32_t)b[2] << 8) | b[3];
+    if (k != 0 && k != 0xffffffffu) { *key = k; break; }
+    if (t == 7) *key = 0x5a17c3e9u;
+  }
+  rand_bytes(rpkey, 16);
+  int nz = 0;
+  for (int i = 0; i < 16; i++) if (rpkey[i]) nz = 1;
+  if (!nz) rpkey[0] = 1;
+  return 0;
+}
+// Resolve DWC keys from the NVS DWC slot, or generate + write new ones if absent.
+static int ensure_dwc_keys(uint32_t *key, unsigned char rpkey[16], int *slot_out) {
+  int existing = 0;
+  int slot = detect_dwc_slot(&existing);
+  struct nvs_state st;
+  if (slot > 0 && existing && read_slot(slot, &st) == 0 && st.type == 7) {
+    *key = st.key;
+    memcpy(rpkey, st.rpkey, 16);
+    if (slot_out) *slot_out = slot;
+    return 0;
+  }
+  gen_keys(key, rpkey);
+  slot = apply_nvs(*key, rpkey, 0);
+  if (slot <= 0) return -1;
+  int was = 0;
+  apply_patch(&was);
+  logmsg("generated new DWC keys: slot=%d registkey=%08x\n", slot, *key);
+  if (slot_out) *slot_out = slot;
+  return 0;
+}
+
+// ------------------------------------------------------------------ status JSON
+static void add_status_json(struct sbuf *b) {
+  struct patch_state ps;
+  get_patch_state(&ps);
+  sb_addf(b, "{\"ok\":true,\"pid\":%d,\"base\":\"0x%llx\",\"found\":%s,\"patched\":%s,\"orig\":%s,\"gate\":\"%s\"",
+          (int)ps.pid, (unsigned long long)ps.base,
+          ps.found ? "true" : "false", ps.patched ? "true" : "false",
+          ps.orig ? "true" : "false", ps.bytes);
+  // NVS: report the DWC (type 7) slot if any, else the first empty slot
+  int existing = 0;
+  int slot = detect_dwc_slot(&existing);
+  struct nvs_state st;
+  if (slot > 0 && read_slot(slot, &st) == 0) {
+    sb_addf(b, ",\"slot\":%d,\"slot_dwc\":%s,\"registkey\":\"0x%08x\",\"type\":%u,\"rpkey\":\"",
+            slot, existing ? "true" : "false", st.key, st.type);
+    sb_add_hex(b, st.rpkey, 16);
+    sb_addf(b, "\"");
+  } else {
+    sb_addf(b, ",\"slot\":0,\"slot_dwc\":false");
+  }
+  ensure_identity(0);
+  char duid[65];
+  build_duid(g_ident.mac, duid);
+  sb_addf(b, ",\"name\":\"%s\",\"name_src\":\"%s\",\"mac\":\"%s\",\"mac_src\":\"%s\",\"duid\":\"%s\"",
+          g_ident.name, g_ident.name_src, g_ident.mac, g_ident.mac_src, duid);
+  sb_addf(b, "}");
+}
+
+// ------------------------------------------------------------------ HTML UI
+static const char *g_html =
+"<!doctype html>\n"
+  "<html lang=\"en\">\n"
+  "<head>\n"
+  "  <meta charset=\"utf-8\">\n"
+  "  <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n"
+  "  <title>qRemoteLan - Native Remote Play enabler for Portal</title>\n"
+  "  <style>\n"
+  "    :root {\n"
+  "      color-scheme: dark;\n"
+  "      --canvas: #151619;\n"
+  "      --surface: #1b1c20;\n"
+  "      --field: #17181b;\n"
+  "      --rule: #33353b;\n"
+  "      --text: #ebebee;\n"
+  "      --muted: #a4a7b0;\n"
+  "      --connected: #a5c5b0;\n"
+  "      --danger: #cbb0b3;\n"
+  "      --font: -apple-system, BlinkMacSystemFont, \"Segoe UI\", sans-serif;\n"
+  "      --mono: \"SF Mono\", Consolas, monospace;\n"
+  "    }\n"
+  "\n"
+  "    *, *::before, *::after { box-sizing: border-box; }\n"
+  "\n"
+  "    body {\n"
+  "      margin: 0;\n"
+  "      background: var(--canvas);\n"
+  "      color: var(--text);\n"
+  "      font: 400 14px/1.5 var(--font);\n"
+  "      -webkit-font-smoothing: antialiased;\n"
+  "    }\n"
+  "\n"
+  "    .shell {\n"
+  "      width: min(912px, calc(100% - 64px));\n"
+  "      margin-inline: auto;\n"
+  "    }\n"
+  "\n"
+  "    main { padding-block: 41px 48px; }\n"
+  "    h1, h2, p, dl, dd { margin: 0; }\n"
+  "\n"
+  "    h1 {\n"
+  "      font-size: clamp(24px, 3.2vw, 36px);\n"
+  "      text-wrap: balance;\n"
+  "      line-height: 1.1;\n"
+  "      font-weight: 640;\n"
+  "      letter-spacing: -.04em;\n"
+  "    }\n"
+  "\n"
+  "    .connection {\n"
+  "      margin: 23px 0 16px;\n"
+  "      padding: 14px 19px;\n"
+  "      border: 1px solid var(--rule);\n"
+  "      border-radius: 7px;\n"
+  "      background: #191a1e;\n"
+  "    }\n"
+  "\n"
+  "    .connection-heading {\n"
+  "      display: flex;\n"
+  "      flex-wrap: wrap;\n"
+  "      align-items: baseline;\n"
+  "      justify-content: space-between;\n"
+  "      gap: 4px 14px;\n"
+  "      margin-bottom: 8px;\n"
+  "    }\n"
+  "\n"
+  "    .device-pair { color: var(--muted); font-size: 12px; }\n"
+  "\n"
+  "    .kv {\n"
+  "      display: grid;\n"
+  "      min-width: 0;\n"
+  "      align-items: baseline;\n"
+  "      gap: 5px 12px;\n"
+  "      font-size: 13px;\n"
+  "    }\n"
+  "\n"
+  "    .kv > span { min-width: 0; overflow-wrap: anywhere; }\n"
+  "    .kv > span:nth-child(odd), label { color: var(--muted); font-size: 12px; }\n"
+  "\n"
+  "    .status-data {\n"
+  "      grid-template-columns: minmax(78px, .75fr) minmax(78px, .8fr) minmax(66px, .62fr) minmax(112px, 1fr) minmax(174px, 1.65fr);\n"
+  "      grid-template-rows: auto auto;\n"
+  "      grid-auto-flow: column;\n"
+  "    }\n"
+  "\n"
+  "    .ok { color: var(--connected); }\n"
+  "    .bad { color: var(--danger); }\n"
+  "    .warn { color: #d3bd8f; }\n"
+  "\n"
+  "    .settings {\n"
+  "      overflow: hidden;\n"
+  "      border: 1px solid var(--rule);\n"
+  "      border-radius: 8px;\n"
+  "      background: var(--surface);\n"
+  "    }\n"
+  "\n"
+  "    .settings-row {\n"
+  "      display: grid;\n"
+  "      grid-template-columns: minmax(150px, .7fr) minmax(0, 2fr);\n"
+  "      gap: 20px;\n"
+  "      padding: 22px;\n"
+  "    }\n"
+  "\n"
+  "    .settings-row + .settings-row { border-top: 1px solid var(--rule); }\n"
+  "\n"
+  "    h2 {\n"
+  "      font-size: 15px;\n"
+  "      line-height: 1.4;\n"
+  "      font-weight: 620;\n"
+  "      letter-spacing: -.015em;\n"
+  "    }\n"
+  "\n"
+  "    .profile-data { grid-template-columns: minmax(116px, .55fr) minmax(0, 1fr); }\n"
+  "\n"
+  "    code { font: 13px var(--mono); }\n"
+  "\n"
+  "    .profile-actions {\n"
+  "      display: flex;\n"
+  "      flex-wrap: wrap;\n"
+  "      gap: 7px;\n"
+  "      margin-top: 13px;\n"
+  "    }\n"
+  "\n"
+  "    .key-fields { display: grid; gap: 8px; }\n"
+  "\n"
+  "    .key-field {\n"
+  "      display: grid;\n"
+  "      grid-template-columns: minmax(116px, .55fr) minmax(0, 1fr);\n"
+  "      align-items: center;\n"
+  "      gap: 12px;\n"
+  "    }\n"
+  "\n"
+  "    input {\n"
+  "      width: 100%;\n"
+  "      min-width: 0;\n"
+  "      height: 36px;\n"
+  "      padding: 0 10px;\n"
+  "      border: 1px solid #3b3e46;\n"
+  "      border-radius: 5px;\n"
+  "      background: var(--field);\n"
+  "      color: #bfc2c9;\n"
+  "      font: 12px var(--mono);\n"
+  "      letter-spacing: .07em;\n"
+  "      opacity: 1;\n"
+  "      -webkit-text-fill-color: #bfc2c9;\n"
+  "    }\n"
+  "\n"
+  "    .key-note {\n"
+  "      margin-top: 8px;\n"
+  "      color: var(--muted);\n"
+  "      font-size: 12px;\n"
+  "    }\n"
+  "\n"
+  "    .settings-actions {\n"
+  "      display: flex;\n"
+  "      align-items: center;\n"
+  "      justify-content: space-between;\n"
+  "      flex-wrap: wrap;\n"
+  "      gap: 9px;\n"
+  "      padding: 13px 22px;\n"
+  "      border-top: 1px solid var(--rule);\n"
+  "      background: #191a1e;\n"
+  "    }\n"
+  "\n"
+  "    .main-actions {\n"
+  "      display: flex;\n"
+  "      flex-wrap: wrap;\n"
+  "      gap: 7px;\n"
+  "    }\n"
+  "\n"
+  "    button, .download {\n"
+  "      min-height: 34px;\n"
+  "      padding: 6px 11px;\n"
+  "      border: 1px solid #41434b;\n"
+  "      border-radius: 5px;\n"
+  "      background: #23252a;\n"
+  "      color: var(--text);\n"
+  "      font: 550 12px/1.3 var(--font);\n"
+  "      white-space: nowrap;\n"
+  "      opacity: 1;\n"
+  "      cursor: pointer;\n"
+  "    }\n"
+  "\n"
+  "    .download {\n"
+  "      display: inline-flex;\n"
+  "      align-items: center;\n"
+  "      text-decoration: none;\n"
+  "    }\n"
+  "\n"
+  "    button:focus-visible, .download:focus-visible, input:focus-visible {\n"
+  "      outline: 2px solid #aeb8c9;\n"
+  "      outline-offset: 3px;\n"
+  "    }\n"
+  "\n"
+  "    #pmsg, #msg { font-size: 12px; overflow-wrap: anywhere; }\n"
+  "    #pmsg:not(:empty) { margin-top: 8px; }\n"
+  "    #msg:not(:empty) { padding: 9px 22px 13px; }\n"
+  "\n"
+  "    button.primary {\n"
+  "      border-color: #bbc0c7;\n"
+  "      background: #ced2d8;\n"
+  "      color: #202127;\n"
+  "      font-weight: 650;\n"
+  "    }\n"
+  "\n"
+  "    button.revert {\n"
+  "      padding-inline: 0;\n"
+  "      border-color: transparent;\n"
+  "      background: transparent;\n"
+  "      color: var(--danger);\n"
+  "    }\n"
+  "\n"
+  "    @media (max-width: 740px) {\n"
+  "      .status-data {\n"
+  "        grid-template-columns: minmax(100px, .55fr) minmax(0, 1fr);\n"
+  "        grid-template-rows: none;\n"
+  "        grid-auto-flow: row;\n"
+  "      }\n"
+  "    }\n"
+  "\n"
+  "    @media (max-width: 700px) {\n"
+  "      .shell { width: calc(100% - 40px); }\n"
+  "      .settings-row { grid-template-columns: minmax(115px, .62fr) minmax(0, 1.7fr); }\n"
+  "    }\n"
+  "\n"
+  "    @media (max-width: 520px) {\n"
+  "      .shell { width: calc(100% - 28px); }\n"
+  "      main { padding-block: 27px 28px; }\n"
+  "      .connection { margin-top: 17px; padding: 12px; }\n"
+  "      .settings-row { grid-template-columns: minmax(0, 1fr); gap: 12px; padding: 16px; }\n"
+  "      .settings-actions { padding: 12px 16px; }\n"
+  "      button, .download { min-height: 37px; }\n"
+  "    }\n"
+  "\n"
+  "    @media (max-width: 360px) {\n"
+  "      .key-field { grid-template-columns: minmax(96px, .55fr) minmax(0, 1fr); gap: 7px; }\n"
+  "    }\n"
+  "  \n"
+  "  </style>\n"
+  "</head>\n"
+  "<body>\n"
+  "  <main class=\"shell\">\n"
+  "    <h1>qRemoteLan - Native Remote Play enabler for Portal</h1>\n"
+  "    <section class=\"connection\" aria-labelledby=\"status-title\">\n"
+  "      <div class=\"connection-heading\">\n"
+  "        <h2 id=\"status-title\">Status</h2>\n"
+  "        <span class=\"device-pair\">PS Portal · PS5</span>\n"
+  "      </div>\n"
+  "      <div class=\"kv status-data\" id=\"st\"></div>\n"
+  "    </section>\n"
+  "\n"
+  "    <div class=\"settings\">\n"
+  "      <section class=\"settings-row\" aria-labelledby=\"profile-title\">\n"
+  "        <h2 id=\"profile-title\">Console profile</h2>\n"
+  "        <div>\n"
+  "          <div class=\"kv profile-data\" id=\"pf\"></div>\n"
+  "          <div class=\"profile-actions\">\n"
+  "            <a href='/data.bin' download='data.bin' class='download'>Download profile</a>\n"
+  "            <button onclick='gen()'>Generate new keys</button>\n"
+  "          </div>\n"
+  "          <div id=\"pmsg\" role=\"status\"></div>\n"
+  "        </div>\n"
+  "      </section>\n"
+  "\n"
+  "      <section class=\"settings-row\" aria-labelledby=\"keys-title\">\n"
+  "        <h2 id=\"keys-title\">Portal pairing keys</h2>\n"
+  "        <div>\n"
+  "          <div class=\"key-fields\">\n"
+  "            <div class=\"key-field\">\n"
+  "              <label for=\"rk\">Registration key</label>\n"
+  "              <input id='rk' maxlength='16' placeholder='a1b2c3d4' autocomplete='off' spellcheck='false'>\n"
+  "            </div>\n"
+  "            <div class=\"key-field\">\n"
+  "              <label for=\"rp\">Remote Play key</label>\n"
+  "              <input id='rp' maxlength='40' placeholder='00112233445566778899aabbccddeeff' autocomplete='off' spellcheck='false'>\n"
+  "            </div>\n"
+  "          </div>\n"
+  "          <p class=\"key-note\">Keep your pairing keys private.</p>\n"
+  "        </div>\n"
+  "      </section>\n"
+  "\n"
+  "      <div class=\"settings-actions\">\n"
+  "        <button onclick='undo()' class='revert'>Revert patch</button>\n"
+  "        <div class=\"main-actions\">\n"
+  "          <button onclick='rePatch()'>Reapply patch</button>\n"
+  "          <button onclick='apply()' class='primary'>Apply changes</button>\n"
+  "        </div>\n"
+  "      </div>\n"
+  "      <div id=\"msg\" role=\"status\"></div>\n"
+  "    </div>\n"
+  "  </main>\n"
+  "  <script>async function j(u){const r=await fetch(u);return await r.json()}function el(id){return document.getElementById(id)}function show(s){ let h=''; h+='<span>Process</span><span class='+(s.found?'ok':'bad')+'>'+(s.found?('SceRemotePlay pid '+s.pid+' &nbsp; base '+s.base):'not found')+'</span>'; h+='<span>Gate patch</span><span class='+(s.patched?'ok':(s.orig?'warn':'bad'))+'>'+(s.patched?'applied':(s.orig?'not applied':'unexpected bytes: '+s.gate))+'</span>'; h+='<span>NVS slot</span><span>'+(s.slot||'-')+(s.slot_dwc?' (DWC)':' (empty)')+'</span>'; if(s.slot){h+='<span>Registkey</span><span>'+s.registkey+'</span><span>RP-Key</span><span style='font-size:.78rem;word-break:break-all'>'+s.rpkey+'</span>'} el('st').innerHTML=h; let p=''; p+='<span>Name</span><span>'+s.name+' ('+s.name_src+')</span>'; p+='<span>MAC</span><span>'+s.mac+' ('+s.mac_src+')</span>'; if(s.duid){p+='<span>DUID</span><span style=\"font-size:.72rem;word-break:break-all\">'+s.duid+'</span>'} el('pf').innerHTML=p; if(document.activeElement!==el('rk')&&document.activeElement!==el('rp')){if(s.registkey&&el('rk').value==='')el('rk').value=s.registkey.replace(/^0x0*/,'').padStart(8,'0');if(s.rpkey&&el('rp').value==='')el('rp').value=s.rpkey}}async function refresh(){try{show(await j('/status'))}catch(e){}}async function apply(){el('msg').textContent='applying...';try{const s=await j('/apply?registkey='+encodeURIComponent(el('rk').value)+'&rpkey='+encodeURIComponent(el('rp').value));el('msg').textContent=s.ok?('OK — slot '+s.slot+', patch '+(s.patched?'applied':'not applied')):('ERROR: '+(s.error||'?'))}catch(e){el('msg').textContent='network error'}refresh()}async function rePatch(){el('msg').textContent='...';try{const s=await j('/patch');el('msg').textContent=s.ok?'patch applied':'ERROR: '+(s.error||'?')}catch(e){}refresh()}async function undo(){try{const s=await j('/undo');el('msg').textContent=s.ok?'patch reverted':'ERROR: '+(s.error||'?')}catch(e){}refresh()}async function gen(){el('pmsg').textContent='generating new keys...';try{const s=await j('/gen');el('pmsg').textContent=s.ok?('new keys: '+s.registkey+' / '+s.rpkey):('ERROR: '+(s.error||'?'));if(s.ok){el('rk').value=s.registkey;el('rp').value=s.rpkey}refresh()}catch(e){el('pmsg').textContent='network error'}}refresh();setInterval(refresh,3000);</script>\n"
+  "</body>\n"
+  "</html>\n";
+
+// ------------------------------------------------------------------ handlers
+static void handle_status(int fd, struct sbuf *b) {
+  add_status_json(b);
+  send_sbuf(fd, b);
+}
+
+static void add_profile_json(struct sbuf *b) {
+  ensure_identity(0);
+  char duid[65];
+  build_duid(g_ident.mac, duid);
+  int existing = 0;
+  int slot = detect_dwc_slot(&existing);
+  struct nvs_state st;
+  int have = 0;
+  if (slot > 0 && existing && read_slot(slot, &st) == 0 && st.type == 7) have = 1;
+  sb_addf(b, "{\"ok\":true,\"name\":\"%s\",\"name_src\":\"%s\",\"mac\":\"%s\",\"mac_src\":\"%s\","
+             "\"duid\":\"%s\",\"have_keys\":%s",
+          g_ident.name, g_ident.name_src, g_ident.mac, g_ident.mac_src, duid, have ? "true" : "false");
+  if (have) {
+    sb_addf(b, ",\"slot\":%d,\"registkey\":\"%08x\",\"rpkey\":\"", slot, st.key);
+    sb_add_hex(b, st.rpkey, 16);
+    sb_addf(b, "\"");
+  }
+  sb_addf(b, "}");
+}
+
+static void handle_profile(int fd, struct sbuf *b) {
+  add_profile_json(b);
+  send_sbuf(fd, b);
+}
+
+static void handle_databin(int fd, const char *q) {
+  ensure_identity(0);
+  char name[128]; snprintf(name, sizeof(name), "%s", g_ident.name);
+  char mac[13]; snprintf(mac, sizeof(mac), "%s", g_ident.mac);
+  char duid[65]; build_duid(mac, duid);
+  char tmp[256];
+  if (get_param(q, "name", tmp, sizeof(tmp)) && tmp[0]) {
+    sanitize_name(tmp, name, sizeof(name));
+    if (!name[0]) snprintf(name, sizeof(name), "PS5");
+  }
+  if (get_param(q, "mac", tmp, sizeof(tmp)) && tmp[0]) {
+    char m[13];
+    if (norm_mac_str(tmp, m) == 0) snprintf(mac, sizeof(mac), "%s", m);
+  }
+  if (get_param(q, "duid", tmp, sizeof(tmp)) && strlen(tmp) == 64) {
+    int ok = 1;
+    for (int i = 0; i < 64; i++) {
+      unsigned char c = (unsigned char)tmp[i];
+      if (c < 0x21 || c > 0x7e) { ok = 0; break; }
+    }
+    if (ok) memcpy(duid, tmp, 65);
+  }
+  uint32_t key = 0; unsigned char rpkey[16]; int slot = 0;
+  if (ensure_dwc_keys(&key, rpkey, &slot) != 0) {
+    send_simple(fd, 400, "text/plain", "failed to prepare NVS record\n");
+    return;
+  }
+  unsigned char bin[0x283];
+  size_t n = build_data_bin(bin, name, mac, key, rpkey, duid);
+  char hdr[512];
+  int hlen = snprintf(hdr, sizeof(hdr),
+      "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: %zu\r\n"
+      "Content-Disposition: attachment; filename=\"data.bin\"\r\n"
+      "Connection: close\r\nCache-Control: no-store\r\n\r\n", n);
+  send_all(fd, hdr, (size_t)hlen);
+  send_all(fd, (const char *)bin, n);
+  logmsg("data.bin: sent %zu bytes (name=%s mac=%s duid=%.12s.. slot=%d key=%08x)\n",
+         n, name, mac, duid, slot, key);
+}
+
+static void handle_gen(int fd, struct sbuf *b, const char *q) {
+  uint32_t key = 0; unsigned char rpkey[16];
+  gen_keys(&key, rpkey);
+  int slot_req = 0; char sls[16];
+  if (get_param(q, "slot", sls, sizeof(sls)) && sls[0]) slot_req = (int)strtol(sls, NULL, 0);
+  int slot = apply_nvs(key, rpkey, slot_req);
+  int was = 0;
+  int pr = apply_patch(&was);
+  struct patch_state ps;
+  get_patch_state(&ps);
+  sb_addf(b, "{\"ok\":%s,\"slot\":%d,\"registkey\":\"%08x\",\"rpkey\":\"",
+          slot > 0 ? "true" : "false", slot, key);
+  sb_add_hex(b, rpkey, 16);
+  sb_addf(b, "\",\"patched\":%s,\"patch_rc\":%d}", ps.patched ? "true" : "false", pr);
+  send_sbuf(fd, b);
+}
+
+static void handle_apply(int fd, struct sbuf *b, const char *q) {
+  char rks[64] = {0}, rps[128] = {0}, sls[16] = {0};
+  if (!get_param(q, "registkey", rks, sizeof(rks)) || !rks[0] ||
+      !get_param(q, "rpkey", rps, sizeof(rps)) || !rps[0]) {
+    sb_addf(b, "{\"ok\":false,\"error\":\"registkey and rpkey are required\"}");
+    send_sbuf(fd, b);
+    return;
+  }
+  uint32_t key = 0;
+  unsigned char rpkey[16];
+  if (parse_registkey(rks, &key) != 0) {
+    sb_addf(b, "{\"ok\":false,\"error\":\"invalid registkey (expected 8 hex chars, e.g. a1b2c3d4)\"}");
+    send_sbuf(fd, b);
+    return;
+  }
+  if (parse_rpkey(rps, rpkey) != 0) {
+    sb_addf(b, "{\"ok\":false,\"error\":\"invalid rpkey (expected 32 hex chars)\"}");
+    send_sbuf(fd, b);
+    return;
+  }
+  int slot_req = 0;
+  if (get_param(q, "slot", sls, sizeof(sls)) && sls[0]) slot_req = (int)strtol(sls, NULL, 0);
+  int slot = apply_nvs(key, rpkey, slot_req);
+  int was = 0;
+  int pr = apply_patch(&was);
+  struct patch_state ps;
+  get_patch_state(&ps);
+  sb_addf(b, "{\"ok\":%s,\"slot\":%d,\"registkey\":\"0x%08x\",\"patched\":%s,\"already_patched\":%s,\"patch_rc\":%d",
+          slot > 0 ? "true" : "false", slot, key, ps.patched ? "true" : "false",
+          was ? "true" : "false", pr);
+  if (slot <= 0 || !ps.patched)
+    sb_addf(b, ",\"error\":\"%s\"", slot <= 0 ? "failed to write NVS" : "failed to apply patch (is SceRemotePlay running?)");
+  sb_addf(b, "}");
+  send_sbuf(fd, b);
+}
+
+static void handle_patch(int fd, struct sbuf *b) {
+  int was = 0;
+  int rc = apply_patch(&was);
+  struct patch_state ps;
+  get_patch_state(&ps);
+  sb_addf(b, "{\"ok\":%s,\"patched\":%s,\"already\":%s,\"rc\":%d,\"pid\":%d,\"base\":\"0x%llx\"",
+          ps.patched ? "true" : "false", ps.patched ? "true" : "false", was ? "true" : "false",
+          rc, (int)ps.pid, (unsigned long long)ps.base);
+  if (!ps.patched) sb_addf(b, ",\"error\":\"patch not applied (SceRemotePlay not found or unexpected bytes)\"");
+  sb_addf(b, "}");
+  send_sbuf(fd, b);
+}
+
+static void handle_undo(int fd, struct sbuf *b) {
+  int rc = undo_patch();
+  struct patch_state ps;
+  get_patch_state(&ps);
+  sb_addf(b, "{\"ok\":%s,\"rc\":%d,\"patched\":%s,\"orig\":%s}",
+          ps.orig ? "true" : "false", rc, ps.patched ? "true" : "false", ps.orig ? "true" : "false");
+  send_sbuf(fd, b);
+}
+
+// ------------------------------------------------------------------ HTTP loop
+static void handle_client(int c) {
+  char req[16384];
+  size_t len = 0;
+  while (len + 1 < sizeof(req)) {
+    ssize_t n = recv(c, req + len, sizeof(req) - 1 - len, 0);
+    if (n <= 0) break;
+    len += (size_t)n; req[len] = 0;
+    if (strstr(req, "\r\n\r\n") || strstr(req, "\n\n")) break;
+  }
+  if (len == 0) return;
+  char method[16] = {0}, target[4096] = {0};
+  if (sscanf(req, "%15s %4095s", method, target) != 2) {
+    send_simple(c, 400, "text/plain", "bad request\n");
+    return;
+  }
+  if (strncmp(method, "GET", 3) != 0) {
+    send_simple(c, 400, "text/plain", "only GET\n");
+    return;
+  }
+  char *q = strchr(target, '?');
+  if (q) *q++ = 0;
+  struct sbuf b;
+  sb_init(&b);
+  if (!b.p) { send_simple(c, 400, "text/plain", "oom\n"); return; }
+
+  if (!strcmp(target, "/")) {
+    send_simple(c, 200, "text/html; charset=utf-8", g_html);
+  } else if (!strcmp(target, "/ping")) {
+    send_simple(c, 200, "text/plain", "pong\n");
+  } else if (!strcmp(target, "/status")) {
+    handle_status(c, &b);
+  } else if (!strcmp(target, "/profile")) {
+    handle_profile(c, &b);
+  } else if (!strcmp(target, "/data.bin")) {
+    handle_databin(c, q);
+  } else if (!strcmp(target, "/gen")) {
+    handle_gen(c, &b, q);
+  } else if (!strcmp(target, "/apply")) {
+    handle_apply(c, &b, q);
+  } else if (!strcmp(target, "/patch")) {
+    handle_patch(c, &b);
+  } else if (!strcmp(target, "/undo")) {
+    handle_undo(c, &b);
+  } else {
+    send_simple(c, 404, "text/plain", "not found\n");
+  }
+  sb_free(&b);
+}
+
+// ------------------------------------------------------------------ config auto-apply
+static void auto_config(void) {
+  FILE *f = fopen(EN_CONF_PATH, "r");
+  if (!f) return;
+  char rk[64] = {0}, rp[128] = {0}, slot_s[16] = {0};
+  char line[256];
+  while (fgets(line, sizeof(line), f)) {
+    char *eq = strchr(line, '=');
+    if (!eq) continue;
+    *eq = 0;
+    char *k = line, *v = eq + 1;
+    while (*k && isspace((unsigned char)*k)) k++;
+    char *ke = k + strlen(k);
+    while (ke > k && isspace((unsigned char)ke[-1])) *--ke = 0;
+    char *ve = v + strlen(v);
+    while (ve > v && isspace((unsigned char)ve[-1])) *--ve = 0;
+    if (!strcmp(k, "registkey")) snprintf(rk, sizeof(rk), "%s", v);
+    else if (!strcmp(k, "rpkey")) snprintf(rp, sizeof(rp), "%s", v);
+    else if (!strcmp(k, "slot")) snprintf(slot_s, sizeof(slot_s), "%s", v);
+  }
+  fclose(f);
+  if (rk[0] && rp[0]) {
+    uint32_t key = 0; unsigned char rpkey[16];
+    if (parse_registkey(rk, &key) == 0 && parse_rpkey(rp, rpkey) == 0) {
+      int slot = apply_nvs(key, rpkey, slot_s[0] ? (int)strtol(slot_s, NULL, 0) : 0);
+      logmsg("autoconf: slot=%d key=0x%08x\n", slot, key);
+    } else logmsg("autoconf: invalid keys\n");
+  }
+}
+
+int main(int argc, char **argv) {
+  unsigned short port = EN_PORT_DEFAULT;
+  if (argc >= 3 && !strcmp(argv[1], "--port")) port = (unsigned short)atoi(argv[2]);
+
+  g_log = fopen(EN_LOG_PATH, "a");
+  signal(SIGPIPE, SIG_IGN);
+  signal(SIGCHLD, SIG_IGN);
+
+  logmsg("=== qremotelan start pid=%d uid=%u euid=%u port=%u\n",
+         (int)getpid(), (unsigned)getuid(), (unsigned)geteuid(), (unsigned)port);
+
+  // Apply code patch at startup (best effort; daemon may not be up yet).
+  int was = 0;
+  int pr = apply_patch(&was);
+  if (pr != 0) logmsg("startup patch rc=%d\n", pr);
+  auto_config();
+
+  int s = socket(AF_INET, SOCK_STREAM, 0);
+  if (s < 0) { logmsg("socket failed errno=%d\n", errno); return 1; }
+  int one = 1;
+  setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+  struct sockaddr_in a;
+  memset(&a, 0, sizeof(a));
+  a.sin_family = AF_INET;
+  a.sin_addr.s_addr = htonl(INADDR_ANY);
+  a.sin_port = htons(port);
+  if (bind(s, (struct sockaddr *)&a, sizeof(a)) != 0 || listen(s, 16) != 0) {
+    logmsg("bind/listen failed errno=%d\n", errno);
+    close(s);
+    return 1;
+  }
+  logmsg("listening on 0.0.0.0:%u\n", (unsigned)port);
+  for (;;) {
+    int c = accept(s, NULL, NULL);
+    if (c < 0) { if (errno == EINTR) continue; continue; }
+    handle_client(c);
+    close(c);
+  }
+  return 0;
+}

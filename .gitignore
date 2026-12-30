@@ -1,0 +1,23 @@
+# Python virtual environment & bytecode
+.venv/
+__pycache__/
+*.pyc
+
+# Logs and runtime state
+*.log
+*.out
+data.bin
+*.debug
+
+# Safety net: never commit certificates, keys, or manifests
+*.pem
+*.key
+*.jwt
+*.p12
+*.der
+certs/
+.cache/
+
+# OS files
+.DS_Store
+Thumbs.db
