@@ -23,17 +23,17 @@ PREFIX = os.path.join(HERE, "frida_java_bridge_prefix.js")
 HOOK = os.path.join(HERE, "portal_offline_hook.js")
 
 
-def build_src(key_class="fc.b", sysver="DWC7.3.0", eternal=False):
+def build_src(key_class="auto", sysver="auto", eternal=False):
     with open(PREFIX, "r", encoding="utf-8") as f:
         pre = f.read()
     with open(HOOK, "r", encoding="utf-8") as f:
         tail = f.read()
     if eternal:
         tail = tail.replace("var ETERNAL_MODE = false;", "var ETERNAL_MODE = true;", 1)
-    if key_class != "fc.b":
-        tail = tail.replace("J.use('fc.b')", "J.use(%s)" % json.dumps(key_class), 1)
-    if sysver != "DWC7.3.0":
-        tail = tail.replace("'DWC7.3.0'", json.dumps(sysver), 1)
+    if key_class and key_class != "auto":
+        tail = tail.replace("var KEY_CLASS = 'auto';", "var KEY_CLASS = %s;" % json.dumps(key_class), 1)
+    if sysver and sysver != "auto":
+        tail = tail.replace("var SYSVER_OVERRIDE = 'auto';", "var SYSVER_OVERRIDE = %s;" % json.dumps(sysver), 1)
     return pre + "\n" + tail
 
 
@@ -184,10 +184,10 @@ def main():
                     help="wait for a new Qmaster PID different from this PID (used with --eternalize after restart)")
     ap.add_argument("--timeout", type=float, default=35.0,
                     help="timeout in seconds for --eternalize mode (default: 35)")
-    ap.add_argument("--key-class", default="fc.b",
-                    help="SQLCipher passphrase provider class in Qmaster (default: fc.b for Qmaster 7.3.0)")
-    ap.add_argument("--sysver", default="DWC7.3.0",
-                    help="DWC version string passed to RpNativeCoreLibrary.init (default: DWC7.3.0)")
+    ap.add_argument("--key-class", default="auto",
+                    help="SQLCipher passphrase provider class in Qmaster, or 'auto' (default: auto via AndroidKeyStore)")
+    ap.add_argument("--sysver", default="auto",
+                    help="DWC version string passed to RpNativeCoreLibrary.init, or 'auto' (default: auto-detected from Qmaster)")
     args = ap.parse_args()
 
     src = build_src(args.key_class, args.sysver, eternal=args.eternalize)

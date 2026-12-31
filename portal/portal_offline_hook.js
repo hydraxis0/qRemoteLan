@@ -23,6 +23,8 @@ frida_java_bridge_default.perform(function() {
   var J = frida_java_bridge_default;
   var ETERNAL_MODE = false;
   var ETERNAL_PROP = 'qremotelan.eternal';
+  var KEY_CLASS = 'auto';
+  var SYSVER_OVERRIDE = 'auto';
   function emit(obj) { try { send(obj); } catch (_) {} }
   function s(x) { try { return "" + x; } catch (e) { return "ERR:" + e; } }
   function sstr(x) { var v = s(x); return (v === "null" || v === "undefined") ? "" : v; }
@@ -37,43 +39,138 @@ frida_java_bridge_default.perform(function() {
     }
   } catch (_) {}
 
+  // ---- version-agnostic helpers (SQLCipher passphrase, SQLiteDatabase, sysver)
+  function getDbPass(ctx, keyClass) {
+    if (keyClass && keyClass !== 'auto') {
+      var KB = J.use(keyClass);
+      var inst = KB.$new(ctx);
+      if (typeof inst.b === 'function') return '' + inst.b();
+      if (typeof inst.c === 'function') return '' + inst.c();
+      throw new Error('key class ' + keyClass + ' has no b()/c() method');
+    }
+    var sp = ctx.getSharedPreferences('mdbek', 0);
+    var encStr = sp.getString('encrypted_key', null);
+    var ivStr = sp.getString('iv', null);
+    if (encStr !== null && encStr !== undefined && ivStr !== null && ivStr !== undefined) {
+      var B64 = J.use('android.util.Base64');
+      var enc = B64.decode.overload('java.lang.String', 'int').call(B64, encStr, 0);
+      var iv = B64.decode.overload('java.lang.String', 'int').call(B64, ivStr, 0);
+      var KS = J.use('java.security.KeyStore');
+      var ks = KS.getInstance.overload('java.lang.String').call(KS, 'AndroidKeyStore');
+      ks.load.overload('java.security.KeyStore$LoadStoreParameter').call(ks, null);
+      var key = ks.getKey('db_encryption_key', null);
+      if (!key) throw new Error('AndroidKeyStore alias db_encryption_key not found');
+      var Cipher = J.use('javax.crypto.Cipher');
+      var IvSpec = J.use('javax.crypto.spec.IvParameterSpec');
+      var c = Cipher.getInstance.overload('java.lang.String').call(Cipher, 'AES/CBC/PKCS7Padding');
+      c.init.overload('int', 'java.security.Key', 'java.security.spec.AlgorithmParameterSpec')
+        .call(c, 2, key, IvSpec.$new(iv));
+      var dec = c.doFinal.overload('[B').call(c, enc);
+      var parts = [];
+      for (var i = 0; i < dec.length; i++) {
+        var v = dec[i] & 0xff;
+        parts.push(String(v > 127 ? v - 256 : v));
+      }
+      return parts.join(',');
+    }
+    var fallbacks = ['fc.b', 'wb.b'];
+    for (var k = 0; k < fallbacks.length; k++) {
+      try { return '' + J.use(fallbacks[k]).$new(ctx).b(); } catch (_) {}
+    }
+    throw new Error('mdbek SharedPreferences empty and no fallback key provider matched');
+  }
+  function openCipherDb(path, pass, flags) {
+    var SQLDB = null;
+    try { SQLDB = J.use('net.sqlcipher.database.SQLiteDatabase'); } catch (_) {}
+    if (SQLDB) {
+      return SQLDB.openDatabase(path, pass, null, flags);
+    }
+    var ZDB = J.use('net.zetetic.database.sqlcipher.SQLiteDatabase');
+    return ZDB.openDatabase.overload(
+      'java.lang.String', 'java.lang.String',
+      'net.zetetic.database.sqlcipher.SQLiteDatabase$CursorFactory', 'int',
+      'net.zetetic.database.DatabaseErrorHandler'
+    ).call(ZDB, path, pass, null, flags, null);
+  }
+  function detectSysver(ctx) {
+    if (SYSVER_OVERRIDE && SYSVER_OVERRIDE !== 'auto') return SYSVER_OVERRIDE;
+    try {
+      var pi = ctx.getPackageManager().getPackageInfo(ctx.getPackageName(), 0);
+      var raw = (pi.versionName && pi.versionName.value !== undefined) ? pi.versionName.value : pi.versionName;
+      var vn = sstr(raw);
+      var m = vn.match(/^(\d+\.\d+\.\d+)/);
+      if (m) return 'DWC' + m[1];
+    } catch (_) {}
+    return 'DWC7.3.0';
+  }
+
   // ---- read account info / region / onlineId from Qmaster SQLCipher DBs
   var acct = { accountId: "", region: "", language: "", onlineId: "" };
   var acctOk = false;
+  var detectedSysver = (SYSVER_OVERRIDE && SYSVER_OVERRIDE !== 'auto') ? SYSVER_OVERRIDE : 'DWC7.3.0';
   try {
     var AT = J.use('android.app.ActivityThread');
     var app = AT.currentApplication();
     if (!app) throw new Error('currentApplication is null (app still starting)');
     var ctx = app.getApplicationContext();
-    var KB = J.use('fc.b');
-    var pass = "" + KB.$new(ctx).b();
-    var SQLDB = J.use('net.sqlcipher.database.SQLiteDatabase');
+    detectedSysver = detectSysver(ctx);
+    var pass = getDbPass(ctx, KEY_CLASS);
     var base = '/data/user/0/com.playstation.qlite.qmaster/databases/';
     function q(db, sql) { try { return "" + db.compileStatement(sql).simpleQueryForString(); } catch (e) { return ""; } }
-    var db1 = SQLDB.openDatabase(base + 'user-data.db', pass, null, 1);
+    var db1 = openCipherDb(base + 'user-data.db', pass, 1);
     acct.accountId = q(db1, "SELECT data FROM encrypted_persistent_data WHERE key='accountId'");
     acct.region = q(db1, "SELECT data FROM encrypted_persistent_data WHERE key='accountRegion'");
     acct.language = q(db1, "SELECT data FROM encrypted_persistent_data WHERE key='accountLanguage'");
     try { db1.close(); } catch (e) {}
-    var db2 = SQLDB.openDatabase(base + 'core_cache.db', pass, null, 1);
+    var db2 = openCipherDb(base + 'core_cache.db', pass, 1);
     var prof = q(db2, "SELECT data FROM core_cache WHERE module='rn-profile' LIMIT 1");
     try { db2.close(); } catch (e) {}
     var m = prof.match(/"onlineId"\s*:\s*"([^"]*)"/);
     if (m) acct.onlineId = m[1];
     acctOk = true;
-    emit({t: 'HOOK_ACCT', accountId: acct.accountId, region: acct.region, language: acct.language, onlineId: acct.onlineId});
+    emit({t: 'HOOK_ACCT', sysver: detectedSysver, accountId: acct.accountId, region: acct.region, language: acct.language, onlineId: acct.onlineId});
   } catch (e) {
     emit({t: 'HOOK_ACCT_ERR', e: s(e)});
   }
 
-  // ---- helper: is RemotePlayClientManager running? (private boolean field 'e')
+  // ---- helpers: RemotePlayClientManager state/start (reflection-based across obfuscated builds)
+  function findMgrRunningField(mgr) {
+    var cls = mgr.getClass();
+    var fields = cls.getDeclaredFields();
+    for (var i = 0; i < fields.length; i++) {
+      var f = fields[i];
+      if (s(f.getType().getName()) === 'boolean') {
+        f.setAccessible(true);
+        return f;
+      }
+    }
+    var fb = cls.getDeclaredField('e');
+    fb.setAccessible(true);
+    return fb;
+  }
   function mgrRunning(inst) {
     try {
       var mgr = inst.remotePlayClientManager.value;
-      var f = mgr.getClass().getDeclaredField('e');
-      f.setAccessible(true);
-      return s(f.get(mgr)) === 'true';
+      return s(findMgrRunningField(mgr).get(mgr)) === 'true';
     } catch (e) { return false; }
+  }
+  function startMgr(mgr) {
+    var Mod = J.use('java.lang.reflect.Modifier');
+    var cls = mgr.getClass();
+    var methods = cls.getDeclaredMethods();
+    for (var i = 0; i < methods.length; i++) {
+      var m = methods[i];
+      var mod = m.getModifiers();
+      if (Mod.isPublic(mod) && !Mod.isStatic(mod) &&
+          m.getParameterTypes().length === 0 &&
+          s(m.getReturnType().getName()) === 'void') {
+        var mname = s(m.getName());
+        mgr[mname].overload().call(mgr);
+        return mname;
+      }
+    }
+    mgr.d();
+    return 'd';
   }
 
   // ---- helper: initialize RpNativeCoreLibrary + start RemotePlayClientManager
@@ -82,6 +179,7 @@ frida_java_bridge_default.perform(function() {
       var RPN = J.use('com.playstation.newcore.RpNativeCoreLibrary');
       var AT2 = J.use('android.app.ActivityThread');
       var c2 = AT2.currentApplication().getApplicationContext();
+      var sysver = detectSysver(c2);
       // [len_hi, len_lo] + bytes of duid (ASCII); pass hex-looking bytes to Java init
       var dhex = '';
       for (var i = 0; i < duid.length; i++) dhex += ('0' + duid.charCodeAt(i).toString(16)).slice(-2);
@@ -93,16 +191,16 @@ frida_java_bridge_default.perform(function() {
       var Cert = J.use('com.playstation.newcore.RpNativeCoreLibrary$RPCoreCertInfo');
       var cert = Cert.$new();
       cert.mCurlCAPath.value = '/system/etc/security/cacerts/';
-      cert.mCurlCAInfo.value = '/data/data/com.playstation.qlite.qmaster/cache/cabundle.pem';
+      cert.mCurlCAInfo.value = '/data/data/' + (sstr(c2.getPackageName()) || 'com.playstation.qlite.qmaster') + '/cache/cabundle.pem';
       var PT = J.use('com.playstation.newcore.RpNativeCoreLibrary$RPCorePlatformType');
       var pt = PT.RP_CORE_PLATFORM_TYPE_DWC.value;
-      var ok = RPN.init(c2, b, 'DWC7.3.0', cert, pt);
+      var ok = RPN.init(c2, b, sysver, cert, pt);
       var setnp = RPN.rpCoreSetNpEnv('np');
-      emit({t: 'HOOK_AUTO_INIT', ok: s(ok), setnp: s(setnp)});
+      emit({t: 'HOOK_AUTO_INIT', ok: s(ok), setnp: s(setnp), sysver: sysver});
       if (s(ok) === 'true' && s(setnp) === '0') {
         var mgr = inst.remotePlayClientManager.value;
-        mgr.d();
-        emit({t: 'HOOK_AUTO_INIT_STARTED', running: mgrRunning(inst)});
+        var startedFn = startMgr(mgr);
+        emit({t: 'HOOK_AUTO_INIT_STARTED', running: mgrRunning(inst), method: startedFn});
       }
     } catch (e) {
       emit({t: 'HOOK_AUTO_INIT_ERR', e: s(e), st: s(e.stack || '')});

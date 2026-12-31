@@ -452,17 +452,30 @@ def wait_for_ps5(explicit_ip=None, port=PS5_PORT_DEFAULT):
         )
     if not st.get("patched"):
         raise RuntimeError(
-            "PS5 payload at %s:%d could not patch SceRemotePlay (gate bytes=%r, base=%s). "
-            "Your PS5 firmware may use a different SceRemotePlay offset than 13.40."
-            % (ip, port, st.get("gate"), st.get("base"))
+            "PS5 payload at %s:%d could not patch SceRemotePlay "
+            "(gate_scan=%s, gate_off=%s, gate bytes=%r, base=%s, text_size=%s). "
+            "Make sure your PS5 firmware supports PS Portal (DWC) Remote Play."
+            % (
+                ip,
+                port,
+                st.get("gate_scan"),
+                st.get("gate_off"),
+                st.get("gate"),
+                st.get("base"),
+                st.get("text_size"),
+            )
         )
 
+    gate_info = ""
+    if st.get("gate_scan") and st.get("gate_off"):
+        gate_info = "%s +%s, " % (st.get("gate_scan"), st.get("gate_off"))
     ok(
-        "PS5 ready at %s:%d — console=%s, SceRemotePlay patched (slot=%s%s)"
+        "PS5 ready at %s:%d — console=%s, SceRemotePlay patched (%sslot=%s%s)"
         % (
             ip,
             port,
             st.get("name") or "PS5",
+            gate_info,
             st.get("slot") or "auto",
             " DWC" if st.get("slot_dwc") else " pending",
         )
@@ -850,11 +863,11 @@ def run_home_connect(args, py, adb, frida_path=None):
             ps5_url,
             "--device",
             frida_dev,
-            "--key-offset",
-            hex(args.key_offset),
             "--key-class",
             args.key_class,
         ]
+        if args.key_offset is not None:
+            inj_cmd += ["--key-offset", hex(args.key_offset)]
         log("Running portal_inject.py ...")
         r = subprocess.run(inj_cmd)
         if r.returncode != 0:
@@ -1079,8 +1092,16 @@ def cmd_status(args):
     if ps5_ip:
         st = ps5_get_json(ps5_ip, "/status", port=args.ps5_port)
         print(
-            "PS5 payload      : %s:%d (name=%s, patched=%s, slot_dwc=%s)"
-            % (ps5_ip, args.ps5_port, st.get("name"), st.get("patched"), st.get("slot_dwc"))
+            "PS5 payload      : %s:%d (name=%s, patched=%s, gate=%s/%s, slot_dwc=%s)"
+            % (
+                ps5_ip,
+                args.ps5_port,
+                st.get("name"),
+                st.get("patched"),
+                st.get("gate_scan") or "?",
+                st.get("gate_off") or "?",
+                st.get("slot_dwc"),
+            )
         )
     else:
         print("PS5 payload      : not found on :%d" % args.ps5_port)
@@ -1144,6 +1165,12 @@ def cmd_clean(args):
     return 0
 
 
+def parse_key_offset(val):
+    if val is None or str(val).strip().lower() == "auto":
+        return None
+    return int(str(val), 0)
+
+
 # ------------------------------------------------------------------ CLI
 def add_common_flags(p):
     p.add_argument("--portal-ip", default=None, help="explicit PS Portal IP (auto-discovered if omitted)")
@@ -1155,9 +1182,9 @@ def add_common_flags(p):
     p.add_argument("--listen-lan", action="store_true", help="bind frida-server to 0.0.0.0 instead of 127.0.0.1 + adb forward")
     p.add_argument("--no-block-updater", action="store_true", help="skip RAM iptables block for updater uid")
     p.add_argument("--no-lan-only", action="store_true", help="skip RAM iptables LAN-only isolation for Qmaster")
-    p.add_argument("--key-offset", type=lambda x: int(x, 0), default=0x3F942C, help="libremoteplay.so key offset (default: 0x3f942c)")
-    p.add_argument("--key-class", default="fc.b", help="Qmaster SQLCipher passphrase class (default: fc.b)")
-    p.add_argument("--sysver", default="DWC7.3.0", help="DWC init version string (default: DWC7.3.0)")
+    p.add_argument("--key-offset", type=parse_key_offset, default=None, help="libremoteplay.so key offset or 'auto' (default: auto-detected at runtime)")
+    p.add_argument("--key-class", default="auto", help="Qmaster SQLCipher passphrase class or 'auto' (default: auto)")
+    p.add_argument("--sysver", default="auto", help="DWC init version string or 'auto' (default: auto-detected from Qmaster)")
 
 
 def main():

@@ -2,12 +2,14 @@
 //
 // WHAT IT DOES
 //   1. Patches SceRemotePlay in memory so the DWC `init` with RP-SupportCmd >= 110000
-//      (sent by a PlayStation Portal) is not rejected with 80108b26.
-//      Byte patch at module_base + 0x4320a:
-//          original: 75 1f 83 bb 58 04   (jne +0x1f; cmp dword [rbx+0x458], 6 ...)
-//          patched : eb 1f 90 90 90 90   (jmp short +0x1f  -> skips the SupportCmd gate)
+//      (sent by a PlayStation Portal) is not rejected with 80108b26 / 0x80fc1021.
+//      Locates the SupportCmd gate dynamically via pattern scan (109999 + 0x80fc1021
+//      anchor, with an exact fast-path for 13.40 at module_base + 0x4320a):
+//          original: 75 <disp>   (jne short +disp before the 109999 / 0x80fc1021 check)
+//          patched : eb <disp>   (jmp short +disp -> skips the SupportCmd gate cleanly)
+//      Aborts without writing memory unless exactly one unique gate match is found.
 //      NOTE: this patch lives in RAM; re-apply it after a PS5 reboot or if
-//      SceRemotePlay restarts. The web UI has a "Re-apply patch" button.
+//      SceRemotePlay restarts. The web UI has a "Reapply patch" button.
 //   2. Writes the Portal's DWC registration into the PS5 Remote Play registration
 //      store via PS5 syscall 0x214 (persistent across reboots):
 //          slot base = 0x41000000 + (slot << 16)
@@ -24,7 +26,7 @@
 //   GET /gen                     generate new random registkey+RP-Key into NVS
 //   GET /apply?registkey=..&rpkey=..[&slot=N]   write NVS records + patch code
 //   GET /patch                   re-apply code patch only
-//   GET /undo                    restore the original 6 bytes at +0x4320a
+//   GET /undo                    restore the original gate branch bytes
 //
 // Console name/MAC: queried from the PS5's own DDP responder (UDP 9302 "SRCH",
 // host-name/host-id), with getifaddrs()/gethostname() as fallbacks. The
@@ -73,10 +75,13 @@
 #define EN_LOG_PATH  "/data/qremotelan.log"
 
 #define RP_COMM "SceRemotePlay"
-#define MAIN_TEXT_SIZE 0x46c000ULL
-#define OFF_GATE 0x4320aULL
-static const unsigned char GATE_ORIG[6]  = {0x75, 0x1f, 0x83, 0xbb, 0x58, 0x04};
-static const unsigned char GATE_PATCH[6] = {0xeb, 0x1f, 0x90, 0x90, 0x90, 0x90};
+#define MAIN_TEXT_SIZE_1340 0x46c000ULL
+#define OFF_GATE_1340 0x4320aULL
+#define MAIN_TEXT_MIN_SIZE 0x100000ULL
+#define MAIN_TEXT_MAX_SIZE 0x2000000ULL
+#define MAIN_EXEC_MAX_BASE 0x10000000ULL
+static const unsigned char GATE_ORIG_1340[6]  = {0x75, 0x1f, 0x83, 0xbb, 0x58, 0x04};
+static const unsigned char GATE_PATCH_1340[6] = {0xeb, 0x1f, 0x90, 0x90, 0x90, 0x90};
 
 #define NVS_BANK 0x41000000ULL
 #define NVS_OFF_KEY  0x200ULL   // dword registkey
@@ -249,15 +254,19 @@ static pid_t find_proc_pid(const char *comm) {
   return found;
 }
 
-static uintptr_t proc_module_base(pid_t pid) {
+static int proc_find_main_text(pid_t pid, uintptr_t *base_out, size_t *size_out) {
+  *base_out = 0;
+  *size_out = 0;
   int mib[4] = {1, 14, 32, 0}; // CTL_KERN, KERN_PROC, KERN_PROC_VMMAP, pid
   mib[3] = (int)pid;
   size_t size = 0;
-  if (sysctl(mib, 4, NULL, &size, NULL, 0) || size == 0) return 0;
+  if (sysctl(mib, 4, NULL, &size, NULL, 0) || size == 0) return -1;
   void *buf = malloc(size);
-  if (!buf) return 0;
-  if (sysctl(mib, 4, buf, &size, NULL, 0)) { free(buf); return 0; }
-  uintptr_t base = 0;
+  if (!buf) return -1;
+  if (sysctl(mib, 4, buf, &size, NULL, 0)) { free(buf); return -1; }
+  uintptr_t best_base = 0;
+  size_t best_size = 0;
+  int best_exact = 0;
   unsigned char *p = (unsigned char *)buf, *end = p + size;
   while (p + 4 <= end) {
     struct kinfo_vmentry *kv = (struct kinfo_vmentry *)p;
@@ -266,11 +275,24 @@ static uintptr_t proc_module_base(pid_t pid) {
     int prot = kv->kve_protection;
     uintptr_t st = (uintptr_t)kv->kve_start;
     uintptr_t en = (uintptr_t)kv->kve_end;
-    if ((prot & 4) && !(prot & 1) && (en - st) == MAIN_TEXT_SIZE) { base = st; break; }
+    size_t seg_sz = (en > st) ? (size_t)(en - st) : 0;
+    // Main binary .text: executable, non-writable, low base (< 256 MB, excluding high .sprx libs)
+    if ((prot & 4) && !(prot & 2) && st < MAIN_EXEC_MAX_BASE &&
+        seg_sz >= MAIN_TEXT_MIN_SIZE && seg_sz <= MAIN_TEXT_MAX_SIZE) {
+      int is_exact = (!(prot & 1) && seg_sz == MAIN_TEXT_SIZE_1340);
+      if (is_exact || (!best_exact && seg_sz > best_size)) {
+        best_base = st;
+        best_size = seg_sz;
+        best_exact = is_exact;
+      }
+    }
     p += ss;
   }
   free(buf);
-  return base;
+  if (!best_base) return -1;
+  *base_out = best_base;
+  *size_out = best_size;
+  return 0;
 }
 
 static int read_mem(pid_t pid, uintptr_t addr, void *buf, size_t len) {
@@ -354,44 +376,161 @@ static int nvs_write_blob16(unsigned long long addr, const unsigned char in[16])
 }
 
 // ------------------------------------------------------------------ gate patch
-struct patch_state { pid_t pid; uintptr_t base; int found; int patched; int orig; char bytes[32]; };
+// Multi-firmware SupportCmd gate finder:
+//   Looks for the unique 32-bit immediate 109999 (0x0001adaf -> af ad 01 00) followed
+//   within 4..24 bytes by the rejection code 0x80fc1021 (21 10 fc 80), and walks back
+//   4..32 bytes to `cmp r32, 0x0a` (83 f8..ff 0a) + short branch `jne/jmp +disp`
+//   (75/eb disp) whose target lands strictly past the 0x80fc1021 constant.
+static void scan_gate_chunk(const unsigned char *buf, size_t len, size_t chunk_off,
+                            size_t *found_off, unsigned char *found_disp, int *matches) {
+  if (len < 24) return;
+  for (size_t i = 8; i + 16 <= len; i++) {
+    if (buf[i] != 0xaf || buf[i + 1] != 0xad || buf[i + 2] != 0x01 || buf[i + 3] != 0x00)
+      continue;
+    size_t err_pos = 0;
+    size_t j_end = (i + 24 <= len - 4) ? (i + 24) : (len - 4);
+    for (size_t j = i + 4; j <= j_end; j++) {
+      if (buf[j] == 0x21 && buf[j + 1] == 0x10 && buf[j + 2] == 0xfc && buf[j + 3] == 0x80) {
+        err_pos = j;
+        break;
+      }
+    }
+    if (!err_pos) continue;
+    size_t k_min = (i > 32) ? (i - 32) : 3;
+    if (k_min < 3) k_min = 3;
+    for (size_t k = i - 4; k >= k_min; k--) {
+      if (buf[k - 3] == 0x83 && (buf[k - 2] & 0xf8) == 0xf8 && buf[k - 1] == 0x0a &&
+          (buf[k] == 0x75 || buf[k] == 0xeb)) {
+        unsigned char disp = buf[k + 1];
+        if (disp >= 0x0c && disp <= 0x60 && (k + 2 + (size_t)disp) > (err_pos + 4)) {
+          size_t abs_off = chunk_off + k;
+          if (*matches == 0 || *found_off != abs_off) {
+            *found_off = abs_off;
+            *found_disp = disp;
+            (*matches)++;
+          }
+          break;
+        }
+      }
+      if (k == k_min) break;
+    }
+  }
+}
+
+static pid_t g_gate_pid = -1;
+static uintptr_t g_gate_base = 0;
+static size_t g_gate_text_sz = 0;
+static size_t g_gate_off = 0;
+static unsigned char g_gate_disp = 0;
+static int g_gate_mode = 0; // 0=none, 1=exact-1340, 2=pattern
+
+static int resolve_gate(pid_t pid, uintptr_t base, size_t text_sz,
+                        size_t *off_out, unsigned char *disp_out, int *mode_out) {
+  if (g_gate_mode && g_gate_pid == pid && g_gate_base == base && g_gate_text_sz == text_sz) {
+    *off_out = g_gate_off;
+    *disp_out = g_gate_disp;
+    *mode_out = g_gate_mode;
+    return 0;
+  }
+  // Fast path: known 13.40 offset & bytes (handles both 2-byte and legacy 6-byte patch)
+  if (text_sz == MAIN_TEXT_SIZE_1340 && OFF_GATE_1340 + 6 <= text_sz) {
+    unsigned char b[6] = {0};
+    if (read_mem(pid, base + OFF_GATE_1340, b, 6) == 0 &&
+        (!memcmp(b, GATE_ORIG_1340, 6) ||
+         !memcmp(b, GATE_PATCH_1340, 6) ||
+         (b[0] == 0xeb && b[1] == 0x1f && !memcmp(b + 2, GATE_ORIG_1340 + 2, 4)))) {
+      g_gate_pid = pid; g_gate_base = base; g_gate_text_sz = text_sz;
+      g_gate_off = (size_t)OFF_GATE_1340; g_gate_disp = 0x1f; g_gate_mode = 1;
+      *off_out = g_gate_off; *disp_out = g_gate_disp; *mode_out = g_gate_mode;
+      return 0;
+    }
+  }
+  // General multi-firmware scan across SceRemotePlay .text in 256 KiB chunks
+  const size_t chunk_sz = 262144;
+  const size_t overlap = 64;
+  unsigned char *buf = (unsigned char *)malloc(chunk_sz + overlap);
+  if (!buf) return -1;
+  size_t found_off = 0;
+  unsigned char found_disp = 0;
+  int matches = 0;
+  for (size_t off = 0; off < text_sz; off += chunk_sz) {
+    size_t read_off = (off >= overlap) ? (off - overlap) : 0;
+    size_t want = (off + chunk_sz <= text_sz) ? (off + chunk_sz - read_off) : (text_sz - read_off);
+    if (want > chunk_sz + overlap) want = chunk_sz + overlap;
+    if (read_mem(pid, base + read_off, buf, want) != 0) continue;
+    scan_gate_chunk(buf, want, read_off, &found_off, &found_disp, &matches);
+  }
+  free(buf);
+  if (matches != 1) {
+    logmsg("scan: gate pattern matches=%d in SceRemotePlay .text (size=0x%zx); aborting safely\n",
+           matches, text_sz);
+    return -1;
+  }
+  g_gate_pid = pid; g_gate_base = base; g_gate_text_sz = text_sz;
+  g_gate_off = found_off; g_gate_disp = found_disp; g_gate_mode = 2;
+  logmsg("scan: unique gate located at +0x%zx (disp=0x%02x, text_size=0x%zx)\n",
+         found_off, (unsigned)found_disp, text_sz);
+  *off_out = g_gate_off; *disp_out = g_gate_disp; *mode_out = g_gate_mode;
+  return 0;
+}
+
+struct patch_state {
+  pid_t pid; uintptr_t base; size_t text_sz; size_t gate_off;
+  unsigned char disp; int scan_mode;
+  int found; int gate_found; int patched; int orig; int legacy6;
+  char bytes[32];
+};
 static void get_patch_state(struct patch_state *st) {
   memset(st, 0, sizeof(*st));
   st->pid = find_proc_pid(RP_COMM);
   if (st->pid < 0) return;
-  st->base = proc_module_base(st->pid);
-  if (!st->base) return;
+  if (proc_find_main_text(st->pid, &st->base, &st->text_sz) != 0) return;
   st->found = 1;
+  if (resolve_gate(st->pid, st->base, st->text_sz, &st->gate_off, &st->disp, &st->scan_mode) != 0) return;
+  st->gate_found = 1;
   unsigned char b[6] = {0};
-  if (read_mem(st->pid, st->base + OFF_GATE, b, 6) != 0) return;
+  if (read_mem(st->pid, st->base + st->gate_off, b, 6) != 0) return;
   for (int i = 0; i < 6; i++) snprintf(st->bytes + i * 2, 3, "%02x", b[i]);
-  st->patched = !memcmp(b, GATE_PATCH, 6);
-  st->orig = !memcmp(b, GATE_ORIG, 6);
+  st->orig = (b[0] == 0x75 && b[1] == st->disp);
+  st->patched = (b[0] == 0xeb && b[1] == st->disp);
+  st->legacy6 = (st->scan_mode == 1 && !memcmp(b, GATE_PATCH_1340, 6));
 }
 static int apply_patch(int *was_already) {
   struct patch_state st;
   if (was_already) *was_already = 0;
   get_patch_state(&st);
   if (!st.found) { logmsg("patch: %s not found\n", RP_COMM); return -1; }
+  if (!st.gate_found) { logmsg("patch: SupportCmd gate not matched on this firmware\n"); return -2; }
   if (st.patched) { if (was_already) *was_already = 1; return 0; }
-  if (!st.orig) { logmsg("patch: unexpected gate bytes %s at 0x%llx\n", st.bytes, (unsigned long long)(st.base + OFF_GATE)); return -2; }
-  if (write_mem(st.pid, st.base + OFF_GATE, GATE_PATCH, 6) != 0) { logmsg("patch: write failed\n"); return -3; }
-  unsigned char chk[6] = {0};
-  if (read_mem(st.pid, st.base + OFF_GATE, chk, 6) != 0 || memcmp(chk, GATE_PATCH, 6)) {
+  if (!st.orig) {
+    logmsg("patch: unexpected gate bytes %s at 0x%llx\n",
+           st.bytes, (unsigned long long)(st.base + st.gate_off));
+    return -2;
+  }
+  unsigned char patch2[2] = {0xeb, st.disp};
+  if (write_mem(st.pid, st.base + st.gate_off, patch2, 2) != 0) { logmsg("patch: write failed\n"); return -3; }
+  unsigned char chk[2] = {0};
+  if (read_mem(st.pid, st.base + st.gate_off, chk, 2) != 0 || memcmp(chk, patch2, 2)) {
     logmsg("patch: verify failed\n");
     return -4;
   }
-  logmsg("patch: applied at 0x%llx (pid %d)\n", (unsigned long long)(st.base + OFF_GATE), (int)st.pid);
+  logmsg("patch: applied at 0x%llx (+0x%zx, disp=0x%02x, pid %d)\n",
+         (unsigned long long)(st.base + st.gate_off), st.gate_off, (unsigned)st.disp, (int)st.pid);
   return 0;
 }
 static int undo_patch(void) {
   struct patch_state st;
   get_patch_state(&st);
-  if (!st.found) return -1;
+  if (!st.found || !st.gate_found) return -1;
   if (st.orig) return 0;
   if (!st.patched) return -2;
-  if (write_mem(st.pid, st.base + OFF_GATE, GATE_ORIG, 6) != 0) return -3;
-  logmsg("patch: reverted\n");
+  if (st.legacy6) {
+    if (write_mem(st.pid, st.base + st.gate_off, GATE_ORIG_1340, 6) != 0) return -3;
+  } else {
+    unsigned char orig2[2] = {0x75, st.disp};
+    if (write_mem(st.pid, st.base + st.gate_off, orig2, 2) != 0) return -3;
+  }
+  logmsg("patch: reverted at +0x%zx\n", st.gate_off);
   return 0;
 }
 
@@ -752,8 +891,9 @@ static int ensure_dwc_keys(uint32_t *key, unsigned char rpkey[16], int *slot_out
 static void add_status_json(struct sbuf *b) {
   struct patch_state ps;
   get_patch_state(&ps);
-  sb_addf(b, "{\"ok\":true,\"pid\":%d,\"base\":\"0x%llx\",\"found\":%s,\"patched\":%s,\"orig\":%s,\"gate\":\"%s\"",
-          (int)ps.pid, (unsigned long long)ps.base,
+  const char *scan_s = ps.scan_mode == 1 ? "exact" : (ps.scan_mode == 2 ? "pattern" : "none");
+  sb_addf(b, "{\"ok\":true,\"pid\":%d,\"base\":\"0x%llx\",\"text_size\":\"0x%zx\",\"gate_off\":\"0x%zx\",\"gate_scan\":\"%s\",\"found\":%s,\"patched\":%s,\"orig\":%s,\"gate\":\"%s\"",
+          (int)ps.pid, (unsigned long long)ps.base, ps.text_sz, ps.gate_off, scan_s,
           ps.found ? "true" : "false", ps.patched ? "true" : "false",
           ps.orig ? "true" : "false", ps.bytes);
   // NVS: report the DWC (type 7) slot if any, else the first empty slot
@@ -1067,7 +1207,7 @@ static const char *g_html =
   "      <div id=\"msg\" role=\"status\"></div>\n"
   "    </div>\n"
   "  </main>\n"
-  "  <script>async function j(u){const r=await fetch(u);return await r.json()}function el(id){return document.getElementById(id)}function show(s){ let h=''; h+='<span>Process</span><span class='+(s.found?'ok':'bad')+'>'+(s.found?('SceRemotePlay pid '+s.pid+' &nbsp; base '+s.base):'not found')+'</span>'; h+='<span>Gate patch</span><span class='+(s.patched?'ok':(s.orig?'warn':'bad'))+'>'+(s.patched?'applied':(s.orig?'not applied':'unexpected bytes: '+s.gate))+'</span>'; h+='<span>NVS slot</span><span>'+(s.slot||'-')+(s.slot_dwc?' (DWC)':' (empty)')+'</span>'; if(s.slot){h+='<span>Registkey</span><span>'+s.registkey+'</span><span>RP-Key</span><span style='font-size:.78rem;word-break:break-all'>'+s.rpkey+'</span>'} el('st').innerHTML=h; let p=''; p+='<span>Name</span><span>'+s.name+' ('+s.name_src+')</span>'; p+='<span>MAC</span><span>'+s.mac+' ('+s.mac_src+')</span>'; if(s.duid){p+='<span>DUID</span><span style=\"font-size:.72rem;word-break:break-all\">'+s.duid+'</span>'} el('pf').innerHTML=p; if(document.activeElement!==el('rk')&&document.activeElement!==el('rp')){if(s.registkey&&el('rk').value==='')el('rk').value=s.registkey.replace(/^0x0*/,'').padStart(8,'0');if(s.rpkey&&el('rp').value==='')el('rp').value=s.rpkey}}async function refresh(){try{show(await j('/status'))}catch(e){}}async function apply(){el('msg').textContent='applying...';try{const s=await j('/apply?registkey='+encodeURIComponent(el('rk').value)+'&rpkey='+encodeURIComponent(el('rp').value));el('msg').textContent=s.ok?('OK — slot '+s.slot+', patch '+(s.patched?'applied':'not applied')):('ERROR: '+(s.error||'?'))}catch(e){el('msg').textContent='network error'}refresh()}async function rePatch(){el('msg').textContent='...';try{const s=await j('/patch');el('msg').textContent=s.ok?'patch applied':'ERROR: '+(s.error||'?')}catch(e){}refresh()}async function undo(){try{const s=await j('/undo');el('msg').textContent=s.ok?'patch reverted':'ERROR: '+(s.error||'?')}catch(e){}refresh()}async function gen(){el('pmsg').textContent='generating new keys...';try{const s=await j('/gen');el('pmsg').textContent=s.ok?('new keys: '+s.registkey+' / '+s.rpkey):('ERROR: '+(s.error||'?'));if(s.ok){el('rk').value=s.registkey;el('rp').value=s.rpkey}refresh()}catch(e){el('pmsg').textContent='network error'}}refresh();setInterval(refresh,3000);</script>\n"
+  "  <script>async function j(u){const r=await fetch(u);return await r.json()}function el(id){return document.getElementById(id)}function show(s){ let h=''; h+='<span>Process</span><span class='+(s.found?'ok':'bad')+'>'+(s.found?('SceRemotePlay pid '+s.pid+' &nbsp; base '+s.base):'not found')+'</span>'; h+='<span>Gate patch</span><span class='+(s.patched?'ok':(s.orig?'warn':'bad'))+'>'+(s.patched?('applied ('+(s.gate_scan||'ok')+' +'+s.gate_off+')'):(s.orig?'not applied':(s.gate_scan==='none'?'no gate match on this firmware':'unexpected bytes: '+s.gate)))+'</span>'; h+='<span>NVS slot</span><span>'+(s.slot||'-')+(s.slot_dwc?' (DWC)':' (empty)')+'</span>'; if(s.slot){h+='<span>Registkey</span><span>'+s.registkey+'</span><span>RP-Key</span><span style='font-size:.78rem;word-break:break-all'>'+s.rpkey+'</span>'} el('st').innerHTML=h; let p=''; p+='<span>Name</span><span>'+s.name+' ('+s.name_src+')</span>'; p+='<span>MAC</span><span>'+s.mac+' ('+s.mac_src+')</span>'; if(s.duid){p+='<span>DUID</span><span style=\"font-size:.72rem;word-break:break-all\">'+s.duid+'</span>'} el('pf').innerHTML=p; if(document.activeElement!==el('rk')&&document.activeElement!==el('rp')){if(s.registkey&&el('rk').value==='')el('rk').value=s.registkey.replace(/^0x0*/,'').padStart(8,'0');if(s.rpkey&&el('rp').value==='')el('rp').value=s.rpkey}}async function refresh(){try{show(await j('/status'))}catch(e){}}async function apply(){el('msg').textContent='applying...';try{const s=await j('/apply?registkey='+encodeURIComponent(el('rk').value)+'&rpkey='+encodeURIComponent(el('rp').value));el('msg').textContent=s.ok?('OK — slot '+s.slot+', patch '+(s.patched?'applied':'not applied')):('ERROR: '+(s.error||'?'))}catch(e){el('msg').textContent='network error'}refresh()}async function rePatch(){el('msg').textContent='...';try{const s=await j('/patch');el('msg').textContent=s.ok?'patch applied':'ERROR: '+(s.error||'?')}catch(e){}refresh()}async function undo(){try{const s=await j('/undo');el('msg').textContent=s.ok?'patch reverted':'ERROR: '+(s.error||'?')}catch(e){}refresh()}async function gen(){el('pmsg').textContent='generating new keys...';try{const s=await j('/gen');el('pmsg').textContent=s.ok?('new keys: '+s.registkey+' / '+s.rpkey):('ERROR: '+(s.error||'?'));if(s.ok){el('rk').value=s.registkey;el('rp').value=s.rpkey}refresh()}catch(e){el('pmsg').textContent='network error'}}refresh();setInterval(refresh,3000);</script>\n"
   "</body>\n"
   "</html>\n";
 
@@ -1203,7 +1343,7 @@ static void handle_patch(int fd, struct sbuf *b) {
   sb_addf(b, "{\"ok\":%s,\"patched\":%s,\"already\":%s,\"rc\":%d,\"pid\":%d,\"base\":\"0x%llx\"",
           ps.patched ? "true" : "false", ps.patched ? "true" : "false", was ? "true" : "false",
           rc, (int)ps.pid, (unsigned long long)ps.base);
-  if (!ps.patched) sb_addf(b, ",\"error\":\"patch not applied (SceRemotePlay not found or unexpected bytes)\"");
+  if (!ps.patched) sb_addf(b, ",\"error\":\"%s\"", !ps.found ? "SceRemotePlay not found" : (!ps.gate_found ? "SupportCmd gate pattern not matched on this firmware" : "unexpected gate bytes"));
   sb_addf(b, "}");
   send_sbuf(fd, b);
 }
