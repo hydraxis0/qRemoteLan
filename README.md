@@ -27,34 +27,11 @@ Because it uses the Portal's native DWC Remote Play stack rather than a sideload
 
 1. **PS5** — Load `ps5/dist/qremotelan.elf` on your PS5 (connected to your home LAN).
 2. **PS Portal** — Root your Portal so wireless ADB (`:5555`) is active as `uid=0`.
-
-   <details>
-   <summary>Using <code>milh0usec/psportal-6.0.0-root</code> (<code>7_3_0_WIP</code>) on 7.3.0? Click to enable <code>adb root</code> before flashing</summary>
-
-   Stock `7_3_0_WIP` starts `adbd` as `uid=2000 (shell)` without `/system/bin/su`, and retail Android `adbd` rejects `adb root` unless `ro.debuggable=1` is set in RAM. Inside your cloned `psportal-6.0.0-root` folder, run this once before `python3 tools/build_and_flash.py --fw73` (patches both `--fw73` and `--fw73 --apk` paths cleanly; `qremotelan.py` then runs `adb root` automatically):
-
-   ```sh
-   python3 -c '
-   from pathlib import Path
-   patch = (
-       "\"F=/dev/__properties__/u:object_r:build_prop:s0\",\n"
-       "          \"O=$(grep -a -b -o ro.debuggable $F | head -1 | cut -d: -f1)\",\n"
-       "          \"case $O in \x27\x27|*[!0-9]*) O=0;; esac\",\n"
-       "          \"if [ $O -gt 100 ] && [ \\\"$(dd if=$F bs=1 skip=$((O-92)) count=1 2>/dev/null)\\\" = 0 ]; then printf 1|dd of=$F bs=1 seek=$((O-92)) conv=notrunc 2>/dev/null; fi\",\n"
-       "          "
-   )
-   for rel, anchor in [
-       ("7_3_0_WIP/root_adb.js", "\"echo -n u:r:adbd:s0 > /proc/self/attr/current\","),
-       ("tools/build_and_flash.py", "\"echo -n u:r:adbd:s0>/proc/self/attr/current;setprop service.adb.tcp.port 5555\","),
-   ]:
-       p = Path(rel)
-       txt = p.read_text(encoding="utf-8")
-       if "build_prop:s0" not in txt and anchor in txt:
-           p.write_text(txt.replace(anchor, patch + anchor, 1), encoding="utf-8")
-           print("Patched", rel)
-   '
-   ```
-   </details>
+   - Using [`milh0usec/psportal-6.0.0-root`](https://github.com/milh0usec/psportal-6.0.0-root) on **7.3.0**? Flash with its built-in `--adb-root` flag:
+     ```sh
+     python3 tools/build_and_flash.py --fw73 --adb-root --port <PORT>
+     ```
+     *(Add `--apk` if you also bundle the launcher; `qremotelan.py` handles `adb root` automatically.)*
 
 3. **Host PC** — Run one command (works natively on macOS, Linux, and Windows — no manual `pip` or Frida setup needed):
    ```sh
