@@ -102,6 +102,20 @@ python3 qremotelan.py unblock-net             # Remove RAM iptables rules live (
 
 ---
 
+## Changelog
+
+### **v0.2.0b** *(Latest)*
+- **PS5 multi-firmware support (`8.00 – 13.40+`)**: dynamic `SceRemotePlay` pattern scanning with safe abort on mismatch, minimal 2-byte branch patch, and scan telemetry (`gate_scan` / `gate_off`) in `/status` and Web UI.
+- **PS Portal runtime auto-detection (`5.1.0, 6.0.0, 7.3.0`)**: automatic `libremoteplay.so` key-function scan, `AndroidKeyStore`-based SQLCipher passphrase derivation (no obfuscated class names), auto-detected `DWC<version>`, and reflection-based `RemotePlayClientManager` start.
+- **CLI**: `--key-offset`, `--key-class`, and `--sysver` now default to `auto` while keeping manual override flags.
+
+### **v0.1.0b**
+- Initial public beta: native LAN DWC Remote Play bridge, guided cross-platform wizard (`qremotelan.py`), resident Frida hooks (`Script.eternalize()`), RAM-only OTA/LAN firewall rules, and PS5 payload (`qremotelan.elf`).
+
+Full details in [`CHANGELOG.md`](CHANGELOG.md).
+
+---
+
 ## Advanced Guides
 
 <details>
