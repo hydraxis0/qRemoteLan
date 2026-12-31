@@ -418,7 +418,22 @@ __DB_HELPERS__
       function exec(db, sql) {
         try { db.execSQL(sql); return "ok"; } catch (e) { return "ERR:" + e; }
       }
-      function q(db, sql) { try { return "" + db.compileStatement(sql).simpleQueryForString(); } catch (e) { return "ERR:" + e; } }
+      function q(db, sql) {
+        var cur = null;
+        var c = null;
+        try {
+          cur = db.rawQuery.overload('java.lang.String', '[Ljava.lang.String;').call(db, sql, null);
+          if (!cur) return "";
+          c = J.cast(cur, J.use('android.database.Cursor'));
+          if (!c.moveToFirst() || c.isNull(0)) return "";
+          var val = c.getString(0);
+          return (val === null || val === undefined) ? "" : ("" + val);
+        } catch (e) {
+          return "ERR:" + e;
+        } finally {
+          try { if (c) c.close(); else if (cur) cur.close(); } catch (_) {}
+        }
+      }
       // user-data.db
       var db1 = openCipherDb(J, P.base + '/databases/user-data.db', pass, 0);
       send({t: 'U1', v: exec(db1, "INSERT OR REPLACE INTO encrypted_persistent_data(key,data) VALUES('selectedDuid','" + P.duid.replace(/'/g, "''") + "')")});

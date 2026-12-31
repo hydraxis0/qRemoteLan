@@ -81,7 +81,10 @@ python3 qremotelan.py unblock-net             # Remove RAM iptables rules live (
 
 ## Changelog
 
-### **v0.2.1b** *(Latest)*
+### **v0.2.2b** *(Latest)*
+- **Portal 6.0.0 connection fix**: fixed local database queries failing on Portal `6.0.0` (preventing verification errors during injection and empty account fields when connecting to the PS5).
+
+### **v0.2.1b**
 - **Portal 6.0.0 / 5.1.0 cold-start fix**: improved offline cold-start initialization compatibility on older Portal firmwares (`6.0.0` / `5.1.0`).
 - **Compatibility**: updated PS5 supported range to **8.00 – 13.60+**.
 
@@ -188,6 +191,7 @@ Thanks to the open-source projects and researchers whose work made this bridge p
 - **[`ps5-payload-dev/sdk`](https://github.com/ps5-payload-dev/sdk)** (and **`john-tornblom`** / contributors) — for the open-source PS5 payload SDK and toolchain.
 - **[`chiaki-ng/chiaki-ng`](https://github.com/chiaki-ng/chiaki-ng)** (**[`streetpea`](https://github.com/streetpea)** & Chiaki contributors) — for the open-source Remote Play knowledge and protocol research that helped make understanding PlayStation Remote Play possible.
 - **[Frida](https://frida.re/)** & **[`frida-java-bridge`](https://github.com/frida/frida-java-bridge)** — for the dynamic instrumentation toolkit.
+- **[`@xhemp`](https://github.com/xhemp)** — for real-hardware testing and bug reports on PS5 **13.60** and PS Portal **6.0.0** that helped track down and fix multi-firmware compatibility issues.
 
 ---
 

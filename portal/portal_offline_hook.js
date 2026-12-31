@@ -116,7 +116,23 @@ frida_java_bridge_default.perform(function() {
     detectedSysver = detectSysver(ctx);
     var pass = getDbPass(ctx, KEY_CLASS);
     var base = '/data/user/0/com.playstation.qlite.qmaster/databases/';
-    function q(db, sql) { try { return "" + db.compileStatement(sql).simpleQueryForString(); } catch (e) { return ""; } }
+    function q(db, sql) {
+      var cur = null;
+      var c = null;
+      try {
+        cur = db.rawQuery.overload('java.lang.String', '[Ljava.lang.String;').call(db, sql, null);
+        if (!cur) return "";
+        c = J.cast(cur, J.use('android.database.Cursor'));
+        if (!c.moveToFirst() || c.isNull(0)) return "";
+        var val = c.getString(0);
+        return (val === null || val === undefined) ? "" : ("" + val);
+      } catch (e) {
+        emit({t: 'HOOK_DB_QUERY_ERR', e: s(e)});
+        return "";
+      } finally {
+        try { if (c) c.close(); else if (cur) cur.close(); } catch (_) {}
+      }
+    }
     var db1 = openCipherDb(base + 'user-data.db', pass, 1);
     acct.accountId = q(db1, "SELECT data FROM encrypted_persistent_data WHERE key='accountId'");
     acct.region = q(db1, "SELECT data FROM encrypted_persistent_data WHERE key='accountRegion'");

@@ -2,6 +2,13 @@
 
 All notable changes to **qRemoteLan** are documented in this file.
 
+## [v0.2.2b]
+
+### Fixed
+- **Portal 6.0.0 local account & profile read fix**: fixed database queries failing on Portal `6.0.0` (which caused verification errors during profile injection and empty local account data when connecting to the PS5).
+
+---
+
 ## [v0.2.1b]
 
 ### Fixed
@@ -34,6 +41,7 @@ All notable changes to **qRemoteLan** are documented in this file.
 - PS5 payload (`ps5/main.c`, `ps5/dist/qremotelan.elf`) with local LAN dashboard (`:19100`), persistent pairing storage, and RAM-only patching.
 - Resident Portal hooks (no PC needed while playing), RAM-only OTA/LAN firewall rules, cleanup commands (`clean` / `unblock-net`), and log redaction.
 
+[v0.2.2b]: https://github.com/hydraxis0/qRemoteLan/compare/v0.2.1b...v0.2.2b
 [v0.2.1b]: https://github.com/hydraxis0/qRemoteLan/compare/v0.2.0b...v0.2.1b
 [v0.2.0b]: https://github.com/hydraxis0/qRemoteLan/compare/v0.1.0b...v0.2.0b
 [v0.1.0b]: https://github.com/hydraxis0/qRemoteLan/releases/tag/v0.1.0b
