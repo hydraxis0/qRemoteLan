@@ -105,16 +105,15 @@ python3 qremotelan.py unblock-net             # Remove RAM iptables rules live (
 ## Changelog
 
 ### **v0.2.1b** *(Latest)*
-- **Portal 6.0.0 / 5.1.0 cold-start fix**: added automatic 5-arg → 4-arg `RpNativeCoreLibrary.init` fallback in `portal_offline_hook.js` for older Qmaster builds without the `RPCorePlatformType` parameter.
+- **Portal 6.0.0 / 5.1.0 cold-start fix**: improved offline cold-start initialization compatibility on older Portal firmwares (`6.0.0` / `5.1.0`).
 - **Compatibility**: updated PS5 supported range to **8.00 – 13.60+**.
 
 ### **v0.2.0b**
-- **PS5 multi-firmware support (`8.00 – 13.40+`)**: dynamic `SceRemotePlay` pattern scanning with safe abort on mismatch, minimal 2-byte branch patch, and scan telemetry (`gate_scan` / `gate_off`) in `/status` and Web UI.
-- **PS Portal runtime auto-detection (`5.1.0, 6.0.0, 7.3.0`)**: automatic `libremoteplay.so` key-function scan, `AndroidKeyStore`-based SQLCipher passphrase derivation (no obfuscated class names), auto-detected `DWC<version>`, and reflection-based `RemotePlayClientManager` start.
-- **CLI**: `--key-offset`, `--key-class`, and `--sysver` now default to `auto` while keeping manual override flags.
+- **PS5 multi-firmware support (`8.00 – 13.60+`)**: dynamic compatibility scanning on PS5 (no longer tied to a single firmware offset), with safe abort if unmatched.
+- **PS Portal auto-detection (`5.1.0, 6.0.0, 7.3.0`)**: automatic runtime detection across Portal firmwares with no manual version flags required.
 
 ### **v0.1.0b**
-- Initial public beta: native LAN DWC Remote Play bridge, guided cross-platform wizard (`qremotelan.py`), resident Frida hooks (`Script.eternalize()`), RAM-only OTA/LAN firewall rules, and PS5 payload (`qremotelan.elf`).
+- Initial public beta: native LAN Remote Play bridge, guided cross-platform wizard (`qremotelan.py`), resident Portal hooks (no PC needed while playing), RAM-only OTA/LAN firewall rules, and PS5 payload (`qremotelan.elf`).
 
 Full details in [`CHANGELOG.md`](CHANGELOG.md).
 
@@ -126,8 +125,8 @@ Full details in [`CHANGELOG.md`](CHANGELOG.md).
 <summary><b>Project Structure</b></summary>
 
 - `qremotelan.py` — Cross-platform guided wizard & CLI orchestrator (macOS, Linux, Windows). Automatically sets up `.venv`, downloads/verifies official `frida-server-17.32.3`, applies RAM-only firewall rules, and chains the PS5/Portal steps.
-- `ps5/` — PS5 payload source (`main.c`, `Makefile`) and prebuilt `dist/qremotelan.elf` serving a local LAN dashboard (`:19100`). Dynamically locates the `SceRemotePlay` SupportCmd gate via pattern scan (with a 13.40 fast-path) and aborts safely unless a single unique match is found.
-- `portal/` — Portal-side Python/Frida helpers: profile injection (`portal_inject.py`), offline LAN hooks (`portal_hook.py`, `portal_offline_hook.js`), state cleanup (`portal_clear_state.py`), POSIX Frida/firewall helper (`start_portal_frida.sh`), and local profile key inspector (`portal_extract_keys.py` — **sensitive output**: redact credentials before sharing logs or screenshots). Auto-detects Qmaster's native key function, SQLCipher passphrase, and DWC version at runtime (with manual override flags available).
+- `ps5/` — PS5 payload source (`main.c`, `Makefile`) and prebuilt `dist/qremotelan.elf` serving a local LAN dashboard (`:19100`). Dynamically checks firmware compatibility before patching RAM and aborts safely on mismatches.
+- `portal/` — Portal-side Python/Frida helpers: profile injection (`portal_inject.py`), offline LAN hooks (`portal_hook.py`, `portal_offline_hook.js`), state cleanup (`portal_clear_state.py`), POSIX Frida/firewall helper (`start_portal_frida.sh`), and local profile key inspector (`portal_extract_keys.py` — **sensitive output**: redact credentials before sharing logs or screenshots). Auto-detects Portal firmware details at runtime (with manual override flags available).
 
 </details>
 
