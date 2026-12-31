@@ -192,11 +192,30 @@ frida_java_bridge_default.perform(function() {
       var cert = Cert.$new();
       cert.mCurlCAPath.value = '/system/etc/security/cacerts/';
       cert.mCurlCAInfo.value = '/data/data/' + (sstr(c2.getPackageName()) || 'com.playstation.qlite.qmaster') + '/cache/cabundle.pem';
-      var PT = J.use('com.playstation.newcore.RpNativeCoreLibrary$RPCorePlatformType');
-      var pt = PT.RP_CORE_PLATFORM_TYPE_DWC.value;
-      var ok = RPN.init(c2, b, sysver, cert, pt);
+      var ok = false;
+      var initMode = '5-arg';
+      var init5 = null;
+      try {
+        init5 = RPN.init.overload(
+          'android.content.Context', '[B', 'java.lang.String',
+          'com.playstation.newcore.RpNativeCoreLibrary$RPCoreCertInfo',
+          'com.playstation.newcore.RpNativeCoreLibrary$RPCorePlatformType'
+        );
+      } catch (_) {}
+      if (init5) {
+        var PT = J.use('com.playstation.newcore.RpNativeCoreLibrary$RPCorePlatformType');
+        var pt = PT.RP_CORE_PLATFORM_TYPE_DWC.value;
+        ok = init5.call(RPN, c2, b, sysver, cert, pt);
+      } else {
+        initMode = '4-arg';
+        var init4 = RPN.init.overload(
+          'android.content.Context', '[B', 'java.lang.String',
+          'com.playstation.newcore.RpNativeCoreLibrary$RPCoreCertInfo'
+        );
+        ok = init4.call(RPN, c2, b, sysver, cert);
+      }
       var setnp = RPN.rpCoreSetNpEnv('np');
-      emit({t: 'HOOK_AUTO_INIT', ok: s(ok), setnp: s(setnp), sysver: sysver});
+      emit({t: 'HOOK_AUTO_INIT', ok: s(ok), setnp: s(setnp), sysver: sysver, initMode: initMode});
       if (s(ok) === 'true' && s(setnp) === '0') {
         var mgr = inst.remotePlayClientManager.value;
         var startedFn = startMgr(mgr);

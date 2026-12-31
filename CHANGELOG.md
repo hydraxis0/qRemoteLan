@@ -2,6 +2,16 @@
 
 All notable changes to **qRemoteLan** are documented in this file.
 
+## [v0.2.1b]
+
+### Fixed
+- **Portal 6.0.0 / 5.1.0 `RpNativeCoreLibrary.init` overload compatibility** (`portal/portal_offline_hook.js`): added automatic fallback from the 5-argument `init(Context, byte[], String, RPCoreCertInfo, RPCorePlatformType)` overload (Qmaster 7.x) to the 4-argument `init(Context, byte[], String, RPCoreCertInfo)` overload used by Qmaster 6.0.0 / 5.1.0 during cold-start `autoInit()`.
+
+### Changed
+- **Documentation**: updated PS5 compatibility range in `README.md` to **8.00 – 13.60+**.
+
+---
+
 ## [v0.2.0b]
 
 ### Added
@@ -27,5 +37,6 @@ All notable changes to **qRemoteLan** are documented in this file.
 - PS5 payload (`ps5/main.c`, `ps5/dist/qremotelan.elf`) with local LAN dashboard (`:19100`), persistent NVS DWC slot management, and RAM-only `SceRemotePlay` patching.
 - Resident Portal Frida hooks (`Script.eternalize()`), RAM-only OTA/LAN `iptables` isolation, state cleanup (`clean` / `unblock-net`), and credentials/PSN ID log redaction.
 
+[v0.2.1b]: https://github.com/hydraxis0/qRemoteLan/compare/v0.2.0b...v0.2.1b
 [v0.2.0b]: https://github.com/hydraxis0/qRemoteLan/compare/v0.1.0b...v0.2.0b
 [v0.1.0b]: https://github.com/hydraxis0/qRemoteLan/releases/tag/v0.1.0b

@@ -17,7 +17,7 @@ Because it uses the Portal's native DWC Remote Play stack rather than a sideload
 
 | Device | Supported Versions | Requirement |
 | --- | --- | --- |
-| **PS5** | **8.00 – 13.40+** *(dynamic pattern scan; aborts safely if unmatched)* | Payload loader (`elfldr` / Payload Manager) on home LAN |
+| **PS5** | **8.00 – 13.60+** *(dynamic pattern scan; aborts safely if unmatched)* | Payload loader (`elfldr` / Payload Manager) on home LAN |
 | **PS Portal** | **5.1.0, 6.0.0, 7.3.0** *(runtime auto-detection)* | Wireless ADB root (`:5555`, `uid=0`) — e.g. [`Sy1ens/qLiteOut`](https://codeberg.org/Sy1ens/qLiteOut) or [`milh0usec/psportal-6.0.0-root`](https://github.com/milh0usec/psportal-6.0.0-root) *(third-party, not affiliated)* |
 | **Host PC** | **macOS, Linux, Windows** | Python 3 + `adb` *(Android Platform Tools)* — **only needed once per Portal boot** |
 
@@ -104,7 +104,11 @@ python3 qremotelan.py unblock-net             # Remove RAM iptables rules live (
 
 ## Changelog
 
-### **v0.2.0b** *(Latest)*
+### **v0.2.1b** *(Latest)*
+- **Portal 6.0.0 / 5.1.0 cold-start fix**: added automatic 5-arg → 4-arg `RpNativeCoreLibrary.init` fallback in `portal_offline_hook.js` for older Qmaster builds without the `RPCorePlatformType` parameter.
+- **Compatibility**: updated PS5 supported range to **8.00 – 13.60+**.
+
+### **v0.2.0b**
 - **PS5 multi-firmware support (`8.00 – 13.40+`)**: dynamic `SceRemotePlay` pattern scanning with safe abort on mismatch, minimal 2-byte branch patch, and scan telemetry (`gate_scan` / `gate_off`) in `/status` and Web UI.
 - **PS Portal runtime auto-detection (`5.1.0, 6.0.0, 7.3.0`)**: automatic `libremoteplay.so` key-function scan, `AndroidKeyStore`-based SQLCipher passphrase derivation (no obfuscated class names), auto-detected `DWC<version>`, and reflection-based `RemotePlayClientManager` start.
 - **CLI**: `--key-offset`, `--key-class`, and `--sysver` now default to `auto` while keeping manual override flags.
