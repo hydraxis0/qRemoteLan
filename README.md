@@ -1,6 +1,24 @@
-# qRemoteLan
+<div align="center">
 
-Use your **PlayStation Portal's built-in native Remote Play** (stock Qmaster) with your homebrew **PS5** over local LAN — **no PSN cloud required, no third-party streaming client, and no PC needed while playing.**
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/logo-dark.png">
+  <img src="assets/logo-light.png" alt="qRemoteLan" width="390">
+</picture>
+
+**Native LAN Remote Play for PlayStation Portal**, connecting your stock Portal directly to a homebrew PS5 with zero PSN, zero third-party client, and no PC needed while playing.
+
+[![Latest release](https://img.shields.io/github/v/release/hydraxis0/qRemoteLan?display_name=tag&sort=semver&color=4fd2ee&labelColor=151b2b&label=release)](https://github.com/hydraxis0/qRemoteLan/releases/latest)
+[![License: MIT](https://img.shields.io/badge/license-MIT-fbbd44?labelColor=151b2b)](LICENSE)
+[![Stars](https://img.shields.io/github/stars/hydraxis0/qRemoteLan?style=flat&color=fbbd44&labelColor=151b2b)](https://github.com/hydraxis0/qRemoteLan/stargazers)
+[![Open issues](https://img.shields.io/github/issues/hydraxis0/qRemoteLan?color=e8639a&labelColor=151b2b)](https://github.com/hydraxis0/qRemoteLan/issues)
+[![Last commit](https://img.shields.io/github/last-commit/hydraxis0/qRemoteLan?color=4fd2ee&labelColor=151b2b)](https://github.com/hydraxis0/qRemoteLan/commits/main)
+
+[![PS5 8.00 - 13.60+](https://img.shields.io/badge/PS5-8.00%20--%2013.60%2B-3b82f6?logo=playstation&logoColor=white&labelColor=151b2b)](#compatibility)
+[![PS Portal 5.1.0 · 6.0.0 · 7.3.0](https://img.shields.io/badge/PS%20Portal-5.1.0%20%C2%B7%206.0.0%20%C2%B7%207.3.0-4fd2ee?logo=playstation&logoColor=white&labelColor=151b2b)](#compatibility)
+[![Host PC](https://img.shields.io/badge/Host%20PC-macOS%20%C2%B7%20Linux%20%C2%B7%20Windows-4fd2ee?labelColor=151b2b)](#quickstart-3-steps)
+[![X @hydraxis0](https://img.shields.io/badge/X-@hydraxis0-fbbd44?logo=x&logoColor=white&labelColor=151b2b)](https://x.com/hydraxis0)
+
+</div>
 
 Because it uses the Portal's native DWC Remote Play stack rather than a sideloaded app, **100% of native hardware features work out of the box**: adaptive triggers, haptic feedback, low-latency native video/audio, and the stock Portal UI.
 
