@@ -196,13 +196,17 @@ frida_java_bridge_default.perform(function() {
       var AT2 = J.use('android.app.ActivityThread');
       var c2 = AT2.currentApplication().getApplicationContext();
       var sysver = detectSysver(c2);
-      // [len_hi, len_lo] + bytes of duid (ASCII); pass hex-looking bytes to Java init
-      var dhex = '';
-      for (var i = 0; i < duid.length; i++) dhex += ('0' + duid.charCodeAt(i).toString(16)).slice(-2);
-      var n = dhex.length / 2;
+      // [len_hi, len_lo] + decoded DUID bytes (matches RemotePlayClientModule.initialize)
+      var rawHex = '';
+      if (duid && duid.length >= 2 && (duid.length % 2) === 0 && /^[0-9a-fA-F]+$/.test(duid)) {
+        rawHex = duid;
+      } else {
+        for (var i = 0; i < duid.length; i++) rawHex += ('0' + duid.charCodeAt(i).toString(16)).slice(-2);
+      }
+      var n = rawHex.length / 2;
       if (n > 256) n = 256;
       var arr = [(n >> 8) & 255, n & 255];
-      for (var i = 0; i < n; i++) arr.push(parseInt(dhex.substr(i * 2, 2), 16));
+      for (var i = 0; i < n; i++) arr.push(parseInt(rawHex.substr(i * 2, 2), 16));
       var b = J.array('byte', arr);
       var Cert = J.use('com.playstation.newcore.RpNativeCoreLibrary$RPCoreCertInfo');
       var cert = Cert.$new();
@@ -352,6 +356,37 @@ frida_java_bridge_default.perform(function() {
     emit({t: 'HOOK_RM_OK'});
   } catch (e) {
     emit({t: 'HOOK_RM_ERR', e: s(e), st: s(e.stack || '')});
+  }
+
+  // ---- debug-only hook (--keep-hooks): log native Remote Play state transitions & exact errors
+  if (!ETERNAL_MODE) {
+    try {
+      var RPNev = J.use('com.playstation.newcore.RpNativeCoreLibrary');
+      var evOv = RPNev.rpCoreGetEvent.overload('com.playstation.newcore.RpNativeCoreLibrary$RPCoreEvent', 'int');
+      evOv.implementation = function(ev, timeout) {
+        var ok = evOv.call(this, ev, timeout);
+        if (ok && ev) {
+          try {
+            var id = s(ev.mEventId.value);
+            var out = {t: 'HOOK_RP_EVENT', id: id};
+            if (id === 'RP_CORE_EVENT_ERROR' && ev.mEventData && ev.mEventData.value) {
+              var ErrCls = J.use('com.playstation.newcore.RpNativeCoreLibrary$RPCoreErrorInfo');
+              var ei = J.cast(ev.mEventData.value, ErrCls);
+              var exc = 0;
+              try { exc = Number(ei.mExceptionalErrorCode.value) >>> 0; } catch (_) {}
+              out.errorCode = s(ei.mErrorCode.value);
+              out.exceptionalHex = '0x' + exc.toString(16);
+              out.disconnectReason = s(ei.mDisconnectReason.value);
+              out.connectPath = s(ei.mConnectPathType.value);
+              out.progress = s(ei.mProgressStatus.value);
+            }
+            emit(out);
+          } catch (ee) { emit({t: 'HOOK_RP_EVENT_ERR', e: s(ee)}); }
+        }
+        return ok;
+      };
+      emit({t: 'HOOK_RPEV_OK'});
+    } catch (e) { emit({t: 'HOOK_RPEV_ERR', e: s(e)}); }
   }
 
   if (acctOk && lmOk && signInOk && rmOk) {

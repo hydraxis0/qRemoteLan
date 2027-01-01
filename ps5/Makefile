@@ -13,9 +13,9 @@ ELF := dist/qremotelan.elf
 
 all: $(ELF)
 
-$(ELF): main.c
+$(ELF): main.c ui_html.h
 	mkdir -p dist
-	$(CC) $(CFLAGS) -o $@ main.c -Wl,--no-as-needed -lSceNet
+	$(CC) $(CFLAGS) -o $@ main.c -Wl,--no-as-needed -lSceNet -lSceSystemService -lSceUserService
 	$(STRIP) --strip-all $@
 
 clean:

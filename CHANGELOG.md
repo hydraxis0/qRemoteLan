@@ -2,6 +2,25 @@
 
 All notable changes to **qRemoteLan** are documented in this file.
 
+## [v0.3.0b]
+
+### Added
+- **PS5 native notification & auto-open dashboard**: `qremotelan.elf` now shows a PS5 notification with the console LAN address (`http://<PS5_IP>:19100`) and automatically opens the PS5 Web Browser to the local dashboard on launch. Re-launching while already running notifies and reopens the dashboard cleanly.
+- **Autoload controls**: added an `Auto-open on launch: ON/OFF` toggle in the PS5 Web UI (saved only when changed) plus a `--no-browser` flag for autoload setups.
+- **Redesigned offline PS5 Web UI with QR code**: cleaner TV and mobile layout with computer setup steps, an inline scannable QR code to this repository, and advanced pairing tools tucked into a collapsible drawer.
+- **Standalone `qremotelan.elf` release asset**: published directly alongside the release zip for easier Payload Manager installation.
+- **Read-only `/diag` endpoint**: added `http://<PS5_IP>:19100/diag` (read-only, no personal data or keys) to quickly gather firmware pattern info when adding support for new PS5 versions.
+
+### Fixed
+- **Broader PS5 firmware compatibility scan**: added a generalized fallback scan in `qremotelan.elf` to cover additional PS5 firmwares (such as `11.60` and `14.x`) when the primary signature differs.
+- **Portal cold-start & connection diagnostics**: fixed a console ID encoding issue during offline initialization on Portal `6.0.0`/`7.3.0`, and added native Remote Play error event logging when running with `--keep-hooks` (debug mode only, zero gameplay overhead).
+- **Never-signed-in Portal support**: offline hooks now work cleanly even on Portals that have never signed in to PSN.
+- **Pairing slot & console discovery reliability**: improved empty PS5 slot detection and added automatic console discovery retries if the payload launches before Remote Play is ready.
+- **Safer Portal settings updates**: profile injection and cleanup now update Portal app settings atomically.
+- **Cleaner `clean` and `--keep-hooks` flows**: `qremotelan.py clean` now restarts Qmaster automatically, and `--keep-hooks` handles already-active hooks cleanly so live logs stream as expected.
+
+---
+
 ## [v0.2.3b]
 
 ### Fixed
@@ -49,6 +68,7 @@ All notable changes to **qRemoteLan** are documented in this file.
 - PS5 payload (`ps5/main.c`, `ps5/dist/qremotelan.elf`) with local LAN dashboard (`:19100`), persistent pairing storage, and RAM-only patching.
 - Resident Portal hooks (no PC needed while playing), RAM-only OTA/LAN firewall rules, cleanup commands (`clean` / `unblock-net`), and log redaction.
 
+[v0.3.0b]: https://github.com/hydraxis0/qRemoteLan/compare/v0.2.3b...v0.3.0b
 [v0.2.3b]: https://github.com/hydraxis0/qRemoteLan/compare/v0.2.2b...v0.2.3b
 [v0.2.2b]: https://github.com/hydraxis0/qRemoteLan/compare/v0.2.1b...v0.2.2b
 [v0.2.1b]: https://github.com/hydraxis0/qRemoteLan/compare/v0.2.0b...v0.2.1b

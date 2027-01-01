@@ -43,7 +43,7 @@ Because it uses the Portal's native DWC Remote Play stack rather than a sideload
 
 ## Quickstart (3 Steps)
 
-1. **PS5** — Load `ps5/dist/qremotelan.elf` on your PS5 (connected to your home LAN).
+1. **PS5** - Load `ps5/dist/qremotelan.elf` on your PS5 (connected to your home LAN). A PS5 notification shows your console IP and the browser opens the offline setup screen automatically (use `Auto-open on launch` or `--no-browser` for autoload setups).
 2. **PS Portal** — Root your Portal so wireless ADB (`:5555`) is active as `uid=0`.
    - Using [`milh0usec/psportal-6.0.0-root`](https://github.com/milh0usec/psportal-6.0.0-root) on **7.3.0**? Flash with its built-in `--adb-root` flag:
      ```sh
@@ -99,7 +99,12 @@ python3 qremotelan.py unblock-net             # Remove RAM iptables rules live (
 
 ## Changelog
 
-### **v0.2.3b** *(Latest)*
+### **v0.3.0b** *(Latest)*
+- **PS5 native UX & offline Web UI**: native PS5 notification with LAN IP, automatic PS5 Web Browser launch with an `Auto-open on launch` toggle (`--no-browser` for autoloaders), redesigned TV/mobile dashboard with a scannable repo QR code, and standalone `qremotelan.elf` in the release assets.
+- **Broader PS5 compatibility & diagnostics**: generalized fallback scan in `qremotelan.elf` plus a read-only `/diag` endpoint for faster firmware support, offline initialization fix on Portal `6.0.0`/`7.3.0`, and detailed connection error logs under `--keep-hooks`.
+- **Reliability fixes**: support for Portals never signed in to PSN, improved PS5 pairing slot and console discovery reliability, atomic Portal settings updates, and cleaner `clean` / `--keep-hooks` restarts.
+
+### **v0.2.3b**
 - **PS5 payload detection fix**: fixed a regression from `v0.2.0b` where `qremotelan.elf` could fail to locate Remote Play in memory across PS5 firmwares (`11.60`, `13.60`, etc.), and improved PS5 error diagnostics in `qremotelan.py`.
 
 ### **v0.2.2b**
@@ -126,7 +131,7 @@ Full details in [`CHANGELOG.md`](CHANGELOG.md).
 <summary><b>Project Structure</b></summary>
 
 - `qremotelan.py` — Cross-platform guided wizard & CLI orchestrator (macOS, Linux, Windows). Automatically sets up `.venv`, downloads/verifies official `frida-server-17.32.3`, applies RAM-only firewall rules, and chains the PS5/Portal steps.
-- `ps5/` — PS5 payload source (`main.c`, `Makefile`) and prebuilt `dist/qremotelan.elf` serving a local LAN dashboard (`:19100`). Dynamically checks firmware compatibility before patching RAM and aborts safely on mismatches.
+- `ps5/` - PS5 payload source (`main.c`, `ui_html.h`, `Makefile`) and prebuilt `dist/qremotelan.elf` with native PS5 notifications, auto-open browser splash, and local LAN dashboard (`:19100`). Dynamically checks firmware compatibility before patching RAM and aborts safely on mismatches.
 - `portal/` — Portal-side Python/Frida helpers: profile injection (`portal_inject.py`), offline LAN hooks (`portal_hook.py`, `portal_offline_hook.js`), state cleanup (`portal_clear_state.py`), POSIX Frida/firewall helper (`start_portal_frida.sh`), and local profile key inspector (`portal_extract_keys.py` — **sensitive output**: redact credentials before sharing logs or screenshots). Auto-detects Portal firmware details at runtime (with manual override flags available).
 
 </details>

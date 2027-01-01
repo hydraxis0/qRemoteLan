@@ -1,4 +1,4 @@
-// qremotelan.elf — qRemoteLan native LAN DWC Remote Play bridge for PS Portal on a homebrew-enabled PS5.
+// qremotelan.elf - qRemoteLan native LAN DWC Remote Play bridge for PS Portal on a homebrew-enabled PS5.
 //
 // WHAT IT DOES
 //   1. Patches SceRemotePlay in memory so the DWC `init` with RP-SupportCmd >= 110000
@@ -27,6 +27,7 @@
 //   GET /apply?registkey=..&rpkey=..[&slot=N]   write NVS records + patch code
 //   GET /patch                   re-apply code patch only
 //   GET /undo                    restore the original gate branch bytes
+//   GET /diag                    read-only firmware gate scan diagnostics (no keys/PII)
 //
 // Console name/MAC: queried from the PS5's own DDP responder (UDP 9302 "SRCH",
 // host-name/host-id), with getifaddrs()/gethostname() as fallbacks. The
@@ -51,6 +52,7 @@
 #include <net/if_dl.h>
 #include <ifaddrs.h>
 #include <netinet/in.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stdarg.h>
 #include <stdint.h>
@@ -89,8 +91,20 @@ static const unsigned char GATE_PATCH_1340[6] = {0xeb, 0x1f, 0x90, 0x90, 0x90, 0
 #define NVS_OFF_TYPE 0x400ULL   // dword client type (7 = DWC)
 #define NVS_SLOTS 32
 
-// ------------------------------------------------------------------ logging
+// ------------------------------------------------------------------ logging & PS5 shell helpers
 static FILE *g_log;
+static int g_open_browser = 1;
+static unsigned short g_port = EN_PORT_DEFAULT;
+
+typedef struct {
+  char pad[45];
+  char message[3075];
+} ps5_notify_req_t;
+
+extern int sceKernelSendNotificationRequest(int device, ps5_notify_req_t *req, size_t size, int unused);
+extern int sceUserServiceInitialize(void *param);
+extern int sceSystemServiceLaunchWebBrowser(const char *uri, void *param);
+
 static void logmsg(const char *fmt, ...) {
   if (!g_log) return;
   char line[1024];
@@ -100,6 +114,69 @@ static void logmsg(const char *fmt, ...) {
   va_end(ap);
   fprintf(g_log, "%s", line);
   fflush(g_log);
+}
+
+static void ps5_notify(const char *fmt, ...) {
+  ps5_notify_req_t req;
+  memset(&req, 0, sizeof(req));
+  va_list ap;
+  va_start(ap, fmt);
+  vsnprintf(req.message, sizeof(req.message), fmt, ap);
+  va_end(ap);
+  sceKernelSendNotificationRequest(0, &req, sizeof(req), 0);
+  logmsg("notify: %s\n", req.message);
+}
+
+static void get_local_ipv4(char *out, size_t outsz) {
+  if (!out || !outsz) return;
+  out[0] = 0;
+  struct ifaddrs *ifa0 = NULL, *ifa;
+  if (getifaddrs(&ifa0) != 0) return;
+  int best_score = -1;
+  for (ifa = ifa0; ifa; ifa = ifa->ifa_next) {
+    if (!ifa->ifa_addr || ifa->ifa_addr->sa_family != AF_INET) continue;
+    struct sockaddr_in *sin = (struct sockaddr_in *)ifa->ifa_addr;
+    uint32_t ip = ntohl(sin->sin_addr.s_addr);
+    unsigned a = (ip >> 24) & 255, b = (ip >> 16) & 255;
+    if (a == 127 || a == 0) continue;
+    int score = 1;
+    if (a == 192 && b == 168) score = 4;
+    else if (a == 10) score = 3;
+    else if (a == 172 && b >= 16 && b <= 31) score = 3;
+    else if (a == 169 && b == 254) score = 0;
+    if (score > best_score) {
+      char buf[INET_ADDRSTRLEN] = {0};
+      if (inet_ntop(AF_INET, &sin->sin_addr, buf, sizeof(buf))) {
+        best_score = score;
+        snprintf(out, outsz, "%s", buf);
+      }
+    }
+  }
+  freeifaddrs(ifa0);
+}
+
+static void launch_browser_now(unsigned short port) {
+  char url[96];
+  snprintf(url, sizeof(url), "http://127.0.0.1:%u/", (unsigned)port);
+  int urc = sceUserServiceInitialize(NULL);
+  int rc = sceSystemServiceLaunchWebBrowser(url, NULL);
+  logmsg("browser: user_init=0x%x launch %s rc=0x%x\n", (unsigned)urc, url, (unsigned)rc);
+}
+
+static void *browser_launch_thread(void *arg) {
+  unsigned short port = (unsigned short)(uintptr_t)arg;
+  usleep(150000);
+  launch_browser_now(port);
+  return NULL;
+}
+
+static void launch_browser_async(unsigned short port) {
+  pthread_t th;
+  if (pthread_create(&th, NULL, browser_launch_thread, (void *)(uintptr_t)port) == 0) {
+    pthread_detach(th);
+  } else {
+    launch_browser_now(port);
+  }
 }
 
 // ------------------------------------------------------------------ sbuf
@@ -404,12 +481,78 @@ static int nvs_write_blob16(unsigned long long addr, const unsigned char in[16])
 
 // ------------------------------------------------------------------ gate patch
 // Multi-firmware SupportCmd gate finder:
-//   Looks for the unique 32-bit immediate 109999 (0x0001adaf -> af ad 01 00) followed
-//   within 4..36 bytes by the rejection code 0x80fc1021 (21 10 fc 80), and walks back
-//   4..48 bytes to `cmp r32, 0x0a` (83 f8..ff 0a) + short branch `jne/jmp +disp`
-//   (75/eb disp) whose target lands strictly past the 0x80fc1021 constant.
+//   Pass 1 (mode 2): looks for 109999 (af ad 01 00) followed within 4..36 bytes by
+//     0x80fc1021 (21 10 fc 80), walking back to `cmp ..., 0x0a` + short (75/eb) or
+//     near (0f 85 / 90 e9) branch landing strictly past 0x80fc1021.
+//   Pass 2 (mode 3, fallback if Pass 1 finds 0): anchors on 0x80fc1021 followed
+//     within 0..4 bytes by `ja` (0f 87 / 77), preceded by `cmp ..., imm32` where
+//     imm32 is in [50000..300000] (older/newer SupportCmd thresholds), and walks
+//     back to `cmp ..., 0x0a` + short/near branch landing past the `ja`.
+//   Aborts safely unless strictly 1 unique match is found.
+static int match_cmp0a_before(const unsigned char *buf, size_t k) {
+  if (k < 3 || buf[k - 1] != 0x0a) return 0;
+  // cmp r32, 0x0a (83 f8..ff 0a, optional REX prefix before 83)
+  if (buf[k - 3] == 0x83 && (buf[k - 2] & 0xf8) == 0xf8) return 1;
+  // cmp dword [reg], 0x0a
+  if (buf[k - 3] == 0x83 && (buf[k - 2] & 0x38) == 0x38 && (buf[k - 2] & 0xc0) == 0x00 &&
+      (buf[k - 2] & 0x07) != 0x04 && (buf[k - 2] & 0x07) != 0x05) return 1;
+  // cmp dword [reg+disp8], 0x0a
+  if (k >= 4 && buf[k - 4] == 0x83 && (buf[k - 3] & 0x38) == 0x38 && (buf[k - 3] & 0xc0) == 0x40) return 1;
+  // cmp dword [reg+disp32], 0x0a
+  if (k >= 7 && buf[k - 7] == 0x83 && (buf[k - 6] & 0x38) == 0x38 && (buf[k - 6] & 0xc0) == 0x80) return 1;
+  return 0;
+}
+
+static int try_match_branch_before(const unsigned char *buf, size_t len, size_t chunk_off,
+                                   size_t search_hi, size_t past_pos,
+                                   size_t *found_off, unsigned char *found_disp,
+                                   int *found_kind, int *matches) {
+  size_t k_min = (search_hi > 64) ? (search_hi - 64) : 3;
+  if (k_min < 3) k_min = 3;
+  if (search_hi < 4) return 0;
+  for (size_t k = search_hi - 2; k >= k_min; k--) {
+    if (!match_cmp0a_before(buf, k)) {
+      if (k == k_min) break;
+      continue;
+    }
+    // Short jne/jmp: 75/eb disp8
+    if (k + 2 <= len && (buf[k] == 0x75 || buf[k] == 0xeb)) {
+      unsigned char disp = buf[k + 1];
+      if (disp >= 0x0a && disp <= 0x78 && (k + 2 + (size_t)disp) >= past_pos) {
+        size_t abs_off = chunk_off + k;
+        if (*matches == 0 || *found_off != abs_off) {
+          *found_off = abs_off;
+          *found_disp = disp;
+          *found_kind = 1;
+          (*matches)++;
+        }
+        return 1;
+      }
+    }
+    // Near jne/jmp: 0f 85 rel32 (patched: 90 e9 rel32)
+    if (k + 6 <= len &&
+        ((buf[k] == 0x0f && buf[k + 1] == 0x85) || (buf[k] == 0x90 && buf[k + 1] == 0xe9))) {
+      int32_t rel = (int32_t)((uint32_t)buf[k + 2] | ((uint32_t)buf[k + 3] << 8) |
+                              ((uint32_t)buf[k + 4] << 16) | ((uint32_t)buf[k + 5] << 24));
+      if (rel >= 0x0a && rel <= 0x400 && (k + 6 + (size_t)rel) >= past_pos) {
+        size_t abs_off = chunk_off + k;
+        if (*matches == 0 || *found_off != abs_off) {
+          *found_off = abs_off;
+          *found_disp = 0;
+          *found_kind = 2;
+          (*matches)++;
+        }
+        return 1;
+      }
+    }
+    if (k == k_min) break;
+  }
+  return 0;
+}
+
 static void scan_gate_chunk(const unsigned char *buf, size_t len, size_t chunk_off,
-                            size_t *found_off, unsigned char *found_disp, int *matches) {
+                            size_t *found_off, unsigned char *found_disp,
+                            int *found_kind, int *matches) {
   if (len < 24) return;
   for (size_t i = 8; i + 16 <= len; i++) {
     if (buf[i] != 0xaf || buf[i + 1] != 0xad || buf[i + 2] != 0x01 || buf[i + 3] != 0x00)
@@ -423,24 +566,45 @@ static void scan_gate_chunk(const unsigned char *buf, size_t len, size_t chunk_o
       }
     }
     if (!err_pos) continue;
-    size_t k_min = (i > 48) ? (i - 48) : 3;
-    if (k_min < 3) k_min = 3;
-    for (size_t k = i - 4; k >= k_min; k--) {
-      if (buf[k - 3] == 0x83 && (buf[k - 2] & 0xf8) == 0xf8 && buf[k - 1] == 0x0a &&
-          (buf[k] == 0x75 || buf[k] == 0xeb)) {
-        unsigned char disp = buf[k + 1];
-        if (disp >= 0x0a && disp <= 0x70 && (k + 2 + (size_t)disp) > (err_pos + 4)) {
-          size_t abs_off = chunk_off + k;
-          if (*matches == 0 || *found_off != abs_off) {
-            *found_off = abs_off;
-            *found_disp = disp;
-            (*matches)++;
-          }
-          break;
-        }
-      }
-      if (k == k_min) break;
+    try_match_branch_before(buf, len, chunk_off, i, err_pos + 4,
+                            found_off, found_disp, found_kind, matches);
+  }
+}
+
+static void scan_gate_chunk_broad(const unsigned char *buf, size_t len, size_t chunk_off,
+                                  size_t *found_off, unsigned char *found_disp,
+                                  int *found_kind, int *matches) {
+  if (len < 32) return;
+  for (size_t e = 24; e + 10 <= len; e++) {
+    if (buf[e] != 0x21 || buf[e + 1] != 0x10 || buf[e + 2] != 0xfc || buf[e + 3] != 0x80)
+      continue;
+    // Must be immediately followed (within 0..4 B) by unsigned `ja` (0f 87 or 77)
+    size_t ja_end = 0;
+    for (size_t j = e + 4; j <= e + 8 && j + 2 <= len; j++) {
+      if (buf[j] == 0x0f && buf[j + 1] == 0x87 && j + 6 <= len) { ja_end = j + 6; break; }
+      if (buf[j] == 0x77) { ja_end = j + 2; break; }
     }
+    if (!ja_end) continue;
+    // Preceded within 4..24 B by cmp against a plausible SupportCmd threshold (50000..300000)
+    size_t cmp_pos = 0;
+    size_t c_min = (e > 24) ? (e - 24) : 6;
+    if (c_min < 6) c_min = 6;
+    for (size_t c = e - 4; c >= c_min; c--) {
+      uint32_t imm = (uint32_t)buf[c] | ((uint32_t)buf[c + 1] << 8) |
+                     ((uint32_t)buf[c + 2] << 16) | ((uint32_t)buf[c + 3] << 24);
+      if (imm >= 50000u && imm <= 300000u) {
+        int is_cmp = 0;
+        if (buf[c - 1] == 0x3d) is_cmp = 1; // cmp eax, imm32
+        else if (buf[c - 2] == 0x81 && (buf[c - 1] & 0x38) == 0x38) is_cmp = 1; // cmp r32/[reg], imm32
+        else if (buf[c - 3] == 0x81 && (buf[c - 2] & 0x38) == 0x38) is_cmp = 1; // cmp [reg+disp8], imm32
+        else if (buf[c - 6] == 0x81 && (buf[c - 5] & 0x38) == 0x38) is_cmp = 1; // cmp [reg+disp32], imm32
+        if (is_cmp) { cmp_pos = c; break; }
+      }
+      if (c == c_min) break;
+    }
+    if (!cmp_pos) continue;
+    try_match_branch_before(buf, len, chunk_off, cmp_pos, ja_end,
+                            found_off, found_disp, found_kind, matches);
   }
 }
 
@@ -449,14 +613,15 @@ static uintptr_t g_gate_base = 0;
 static size_t g_gate_text_sz = 0;
 static size_t g_gate_off = 0;
 static unsigned char g_gate_disp = 0;
-static int g_gate_mode = 0; // 0=none, 1=exact-1340, 2=pattern
+static int g_gate_kind = 0; // 1=short (75->eb), 2=near (0f 85->90 e9)
+static int g_gate_mode = 0; // 0=none, 1=exact-1340, 2=pattern, 3=pattern-v2
 static pid_t g_miss_logged_pid = -1;
 
 static int resolve_gate_in_seg(pid_t pid, uintptr_t base, size_t text_sz,
                                size_t *off_out, unsigned char *disp_out,
-                               int *mode_out, int *matches_out) {
+                               int *kind_out, int *mode_out, int *matches_out) {
   if (matches_out) *matches_out = 0;
-  // Fast path: known 13.40 offset & bytes (handles both 2-byte and legacy 6-byte patch)
+  // Fast path: known 13.40/13.60 offset & bytes (handles both 2-byte and legacy 6-byte patch)
   if (text_sz == MAIN_TEXT_SIZE_1340 && OFF_GATE_1340 + 6 <= text_sz) {
     unsigned char b[6] = {0};
     if (read_mem(pid, base + OFF_GATE_1340, b, 6) == 0 &&
@@ -466,6 +631,7 @@ static int resolve_gate_in_seg(pid_t pid, uintptr_t base, size_t text_sz,
       if (matches_out) *matches_out = 1;
       *off_out = (size_t)OFF_GATE_1340;
       *disp_out = 0x1f;
+      *kind_out = 1;
       *mode_out = 1;
       return 0;
     }
@@ -475,30 +641,47 @@ static int resolve_gate_in_seg(pid_t pid, uintptr_t base, size_t text_sz,
   const size_t overlap = 128;
   unsigned char *buf = (unsigned char *)malloc(chunk_sz + overlap);
   if (!buf) return -1;
-  size_t found_off = 0;
-  unsigned char found_disp = 0;
-  int matches = 0;
+  size_t found_off = 0, b_off = 0;
+  unsigned char found_disp = 0, b_disp = 0;
+  int found_kind = 0, b_kind = 0;
+  int matches = 0, b_matches = 0;
   for (size_t off = 0; off < text_sz; off += chunk_sz) {
     size_t read_off = (off >= overlap) ? (off - overlap) : 0;
     size_t want = (off + chunk_sz <= text_sz) ? (off + chunk_sz - read_off) : (text_sz - read_off);
     if (want > chunk_sz + overlap) want = chunk_sz + overlap;
     if (read_mem(pid, base + read_off, buf, want) != 0) continue;
-    scan_gate_chunk(buf, want, read_off, &found_off, &found_disp, &matches);
+    scan_gate_chunk(buf, want, read_off, &found_off, &found_disp, &found_kind, &matches);
+    scan_gate_chunk_broad(buf, want, read_off, &b_off, &b_disp, &b_kind, &b_matches);
   }
   free(buf);
-  if (matches_out) *matches_out = matches;
   if (matches == 1) {
+    if (matches_out) *matches_out = 1;
     *off_out = found_off;
     *disp_out = found_disp;
+    *kind_out = found_kind;
     *mode_out = 2;
     return 0;
   }
-  return (matches > 1) ? -2 : -1;
+  if (matches > 1) {
+    if (matches_out) *matches_out = matches;
+    return -2;
+  }
+  if (b_matches == 1) {
+    if (matches_out) *matches_out = 1;
+    *off_out = b_off;
+    *disp_out = b_disp;
+    *kind_out = b_kind;
+    *mode_out = 3;
+    return 0;
+  }
+  if (matches_out) *matches_out = b_matches;
+  return (b_matches > 1) ? -2 : -1;
 }
 
 static int resolve_gate_segs(pid_t pid, const struct exec_seg *segs, int nsegs,
                              uintptr_t *base_out, size_t *size_out,
-                             size_t *off_out, unsigned char *disp_out, int *mode_out) {
+                             size_t *off_out, unsigned char *disp_out,
+                             int *kind_out, int *mode_out) {
   if (g_gate_mode && g_gate_pid == pid) {
     for (int i = 0; i < nsegs; i++) {
       if (segs[i].base == g_gate_base && segs[i].size == g_gate_text_sz) {
@@ -506,6 +689,7 @@ static int resolve_gate_segs(pid_t pid, const struct exec_seg *segs, int nsegs,
         *size_out = g_gate_text_sz;
         *off_out = g_gate_off;
         *disp_out = g_gate_disp;
+        *kind_out = g_gate_kind;
         *mode_out = g_gate_mode;
         return 0;
       }
@@ -516,23 +700,26 @@ static int resolve_gate_segs(pid_t pid, const struct exec_seg *segs, int nsegs,
   for (int i = 0; i < nsegs; i++) {
     size_t off = 0;
     unsigned char disp = 0;
+    int kind = 0;
     int mode = 0;
     int matches = 0;
-    int rc = resolve_gate_in_seg(pid, segs[i].base, segs[i].size, &off, &disp, &mode, &matches);
+    int rc = resolve_gate_in_seg(pid, segs[i].base, segs[i].size, &off, &disp, &kind, &mode, &matches);
     if (rc == 0) {
       g_gate_pid = pid;
       g_gate_base = segs[i].base;
       g_gate_text_sz = segs[i].size;
       g_gate_off = off;
       g_gate_disp = disp;
+      g_gate_kind = kind;
       g_gate_mode = mode;
-      logmsg("scan: unique gate located in seg[%d] base=0x%llx size=0x%zx prot=%d at +0x%zx (disp=0x%02x, mode=%d)\n",
+      logmsg("scan: unique gate located in seg[%d] base=0x%llx size=0x%zx prot=%d at +0x%zx (disp=0x%02x, kind=%d, mode=%d)\n",
              i, (unsigned long long)segs[i].base, segs[i].size, segs[i].prot,
-             off, (unsigned)disp, mode);
+             off, (unsigned)disp, kind, mode);
       *base_out = segs[i].base;
       *size_out = segs[i].size;
       *off_out = off;
       *disp_out = disp;
+      *kind_out = kind;
       *mode_out = mode;
       return 0;
     }
@@ -557,7 +744,7 @@ static int resolve_gate_segs(pid_t pid, const struct exec_seg *segs, int nsegs,
 
 struct patch_state {
   pid_t pid; uintptr_t base; size_t text_sz; size_t gate_off;
-  unsigned char disp; int scan_mode; int exec_segs;
+  unsigned char disp; int gate_kind; int scan_mode; int exec_segs;
   int found; int gate_found; int patched; int orig; int legacy6;
   char bytes[32];
 };
@@ -573,13 +760,18 @@ static void get_patch_state(struct patch_state *st) {
   st->base = segs[0].base;
   st->text_sz = segs[0].size;
   if (resolve_gate_segs(st->pid, segs, nsegs, &st->base, &st->text_sz,
-                        &st->gate_off, &st->disp, &st->scan_mode) != 0) return;
+                        &st->gate_off, &st->disp, &st->gate_kind, &st->scan_mode) != 0) return;
   st->gate_found = 1;
   unsigned char b[6] = {0};
   if (read_mem(st->pid, st->base + st->gate_off, b, 6) != 0) return;
   for (int i = 0; i < 6; i++) snprintf(st->bytes + i * 2, 3, "%02x", b[i]);
-  st->orig = (b[0] == 0x75 && b[1] == st->disp);
-  st->patched = (b[0] == 0xeb && b[1] == st->disp);
+  if (st->gate_kind == 2) {
+    st->orig = (b[0] == 0x0f && b[1] == 0x85);
+    st->patched = (b[0] == 0x90 && b[1] == 0xe9);
+  } else {
+    st->orig = (b[0] == 0x75 && b[1] == st->disp);
+    st->patched = (b[0] == 0xeb && b[1] == st->disp);
+  }
   st->legacy6 = (st->scan_mode == 1 && !memcmp(b, GATE_PATCH_1340, 6));
 }
 static int apply_patch(int *was_already) {
@@ -594,15 +786,17 @@ static int apply_patch(int *was_already) {
            st.bytes, (unsigned long long)(st.base + st.gate_off));
     return -2;
   }
-  unsigned char patch2[2] = {0xeb, st.disp};
+  unsigned char patch2[2];
+  if (st.gate_kind == 2) { patch2[0] = 0x90; patch2[1] = 0xe9; }
+  else { patch2[0] = 0xeb; patch2[1] = st.disp; }
   if (write_mem(st.pid, st.base + st.gate_off, patch2, 2) != 0) { logmsg("patch: write failed\n"); return -3; }
   unsigned char chk[2] = {0};
   if (read_mem(st.pid, st.base + st.gate_off, chk, 2) != 0 || memcmp(chk, patch2, 2)) {
     logmsg("patch: verify failed\n");
     return -4;
   }
-  logmsg("patch: applied at 0x%llx (+0x%zx, disp=0x%02x, pid %d)\n",
-         (unsigned long long)(st.base + st.gate_off), st.gate_off, (unsigned)st.disp, (int)st.pid);
+  logmsg("patch: applied at 0x%llx (+0x%zx, kind=%d, disp=0x%02x, pid %d)\n",
+         (unsigned long long)(st.base + st.gate_off), st.gate_off, st.gate_kind, (unsigned)st.disp, (int)st.pid);
   return 0;
 }
 static int undo_patch(void) {
@@ -614,7 +808,9 @@ static int undo_patch(void) {
   if (st.legacy6) {
     if (write_mem(st.pid, st.base + st.gate_off, GATE_ORIG_1340, 6) != 0) return -3;
   } else {
-    unsigned char orig2[2] = {0x75, st.disp};
+    unsigned char orig2[2];
+    if (st.gate_kind == 2) { orig2[0] = 0x0f; orig2[1] = 0x85; }
+    else { orig2[0] = 0x75; orig2[1] = st.disp; }
     if (write_mem(st.pid, st.base + st.gate_off, orig2, 2) != 0) return -3;
   }
   logmsg("patch: reverted at +0x%zx\n", st.gate_off);
@@ -993,7 +1189,7 @@ static int ensure_dwc_keys(uint32_t *key, unsigned char rpkey[16], int *slot_out
 static void add_status_json(struct sbuf *b) {
   struct patch_state ps;
   get_patch_state(&ps);
-  const char *scan_s = ps.scan_mode == 1 ? "exact" : (ps.scan_mode == 2 ? "pattern" : "none");
+  const char *scan_s = ps.scan_mode == 1 ? "exact" : (ps.scan_mode == 2 ? "pattern" : (ps.scan_mode == 3 ? "pattern-v2" : "none"));
   sb_addf(b, "{\"ok\":true,\"pid\":%d,\"base\":\"0x%llx\",\"text_size\":\"0x%zx\",\"exec_segs\":%d,\"gate_off\":\"0x%zx\",\"gate_scan\":\"%s\",\"found\":%s,\"patched\":%s,\"orig\":%s,\"gate\":\"%s\"",
           (int)ps.pid, (unsigned long long)ps.base, ps.text_sz, ps.exec_segs, ps.gate_off, scan_s,
           ps.found ? "true" : "false", ps.patched ? "true" : "false",
@@ -1013,305 +1209,16 @@ static void add_status_json(struct sbuf *b) {
   ensure_identity(0);
   char duid[65];
   build_duid(g_ident.mac, duid);
-  sb_addf(b, ",\"name\":\"%s\",\"name_src\":\"%s\",\"mac\":\"%s\",\"mac_src\":\"%s\",\"duid\":\"%s\"",
-          g_ident.name, g_ident.name_src, g_ident.mac, g_ident.mac_src, duid);
+  char lan_ip[INET_ADDRSTRLEN] = {0};
+  get_local_ipv4(lan_ip, sizeof(lan_ip));
+  sb_addf(b, ",\"name\":\"%s\",\"name_src\":\"%s\",\"mac\":\"%s\",\"mac_src\":\"%s\",\"duid\":\"%s\",\"ip\":\"%s\",\"port\":%u,\"open_browser\":%s",
+          g_ident.name, g_ident.name_src, g_ident.mac, g_ident.mac_src, duid,
+          lan_ip, (unsigned)g_port, g_open_browser ? "true" : "false");
   sb_addf(b, "}");
 }
 
 // ------------------------------------------------------------------ HTML UI
-static const char *g_html =
-"<!doctype html>\n"
-  "<html lang=\"en\">\n"
-  "<head>\n"
-  "  <meta charset=\"utf-8\">\n"
-  "  <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n"
-  "  <title>qRemoteLan - Native Remote Play enabler for Portal</title>\n"
-  "  <style>\n"
-  "    :root {\n"
-  "      color-scheme: dark;\n"
-  "      --canvas: #151619;\n"
-  "      --surface: #1b1c20;\n"
-  "      --field: #17181b;\n"
-  "      --rule: #33353b;\n"
-  "      --text: #ebebee;\n"
-  "      --muted: #a4a7b0;\n"
-  "      --connected: #a5c5b0;\n"
-  "      --danger: #cbb0b3;\n"
-  "      --font: -apple-system, BlinkMacSystemFont, \"Segoe UI\", sans-serif;\n"
-  "      --mono: \"SF Mono\", Consolas, monospace;\n"
-  "    }\n"
-  "\n"
-  "    *, *::before, *::after { box-sizing: border-box; }\n"
-  "\n"
-  "    body {\n"
-  "      margin: 0;\n"
-  "      background: var(--canvas);\n"
-  "      color: var(--text);\n"
-  "      font: 400 14px/1.5 var(--font);\n"
-  "      -webkit-font-smoothing: antialiased;\n"
-  "    }\n"
-  "\n"
-  "    .shell {\n"
-  "      width: min(912px, calc(100% - 64px));\n"
-  "      margin-inline: auto;\n"
-  "    }\n"
-  "\n"
-  "    main { padding-block: 41px 48px; }\n"
-  "    h1, h2, p, dl, dd { margin: 0; }\n"
-  "\n"
-  "    h1 {\n"
-  "      font-size: clamp(24px, 3.2vw, 36px);\n"
-  "      text-wrap: balance;\n"
-  "      line-height: 1.1;\n"
-  "      font-weight: 640;\n"
-  "      letter-spacing: -.04em;\n"
-  "    }\n"
-  "\n"
-  "    .connection {\n"
-  "      margin: 23px 0 16px;\n"
-  "      padding: 14px 19px;\n"
-  "      border: 1px solid var(--rule);\n"
-  "      border-radius: 7px;\n"
-  "      background: #191a1e;\n"
-  "    }\n"
-  "\n"
-  "    .connection-heading {\n"
-  "      display: flex;\n"
-  "      flex-wrap: wrap;\n"
-  "      align-items: baseline;\n"
-  "      justify-content: space-between;\n"
-  "      gap: 4px 14px;\n"
-  "      margin-bottom: 8px;\n"
-  "    }\n"
-  "\n"
-  "    .device-pair { color: var(--muted); font-size: 12px; }\n"
-  "\n"
-  "    .kv {\n"
-  "      display: grid;\n"
-  "      min-width: 0;\n"
-  "      align-items: baseline;\n"
-  "      gap: 5px 12px;\n"
-  "      font-size: 13px;\n"
-  "    }\n"
-  "\n"
-  "    .kv > span { min-width: 0; overflow-wrap: anywhere; }\n"
-  "    .kv > span:nth-child(odd), label { color: var(--muted); font-size: 12px; }\n"
-  "\n"
-  "    .status-data {\n"
-  "      grid-template-columns: minmax(78px, .75fr) minmax(78px, .8fr) minmax(66px, .62fr) minmax(112px, 1fr) minmax(174px, 1.65fr);\n"
-  "      grid-template-rows: auto auto;\n"
-  "      grid-auto-flow: column;\n"
-  "    }\n"
-  "\n"
-  "    .ok { color: var(--connected); }\n"
-  "    .bad { color: var(--danger); }\n"
-  "    .warn { color: #d3bd8f; }\n"
-  "\n"
-  "    .settings {\n"
-  "      overflow: hidden;\n"
-  "      border: 1px solid var(--rule);\n"
-  "      border-radius: 8px;\n"
-  "      background: var(--surface);\n"
-  "    }\n"
-  "\n"
-  "    .settings-row {\n"
-  "      display: grid;\n"
-  "      grid-template-columns: minmax(150px, .7fr) minmax(0, 2fr);\n"
-  "      gap: 20px;\n"
-  "      padding: 22px;\n"
-  "    }\n"
-  "\n"
-  "    .settings-row + .settings-row { border-top: 1px solid var(--rule); }\n"
-  "\n"
-  "    h2 {\n"
-  "      font-size: 15px;\n"
-  "      line-height: 1.4;\n"
-  "      font-weight: 620;\n"
-  "      letter-spacing: -.015em;\n"
-  "    }\n"
-  "\n"
-  "    .profile-data { grid-template-columns: minmax(116px, .55fr) minmax(0, 1fr); }\n"
-  "\n"
-  "    code { font: 13px var(--mono); }\n"
-  "\n"
-  "    .profile-actions {\n"
-  "      display: flex;\n"
-  "      flex-wrap: wrap;\n"
-  "      gap: 7px;\n"
-  "      margin-top: 13px;\n"
-  "    }\n"
-  "\n"
-  "    .key-fields { display: grid; gap: 8px; }\n"
-  "\n"
-  "    .key-field {\n"
-  "      display: grid;\n"
-  "      grid-template-columns: minmax(116px, .55fr) minmax(0, 1fr);\n"
-  "      align-items: center;\n"
-  "      gap: 12px;\n"
-  "    }\n"
-  "\n"
-  "    input {\n"
-  "      width: 100%;\n"
-  "      min-width: 0;\n"
-  "      height: 36px;\n"
-  "      padding: 0 10px;\n"
-  "      border: 1px solid #3b3e46;\n"
-  "      border-radius: 5px;\n"
-  "      background: var(--field);\n"
-  "      color: #bfc2c9;\n"
-  "      font: 12px var(--mono);\n"
-  "      letter-spacing: .07em;\n"
-  "      opacity: 1;\n"
-  "      -webkit-text-fill-color: #bfc2c9;\n"
-  "    }\n"
-  "\n"
-  "    .key-note {\n"
-  "      margin-top: 8px;\n"
-  "      color: var(--muted);\n"
-  "      font-size: 12px;\n"
-  "    }\n"
-  "\n"
-  "    .settings-actions {\n"
-  "      display: flex;\n"
-  "      align-items: center;\n"
-  "      justify-content: space-between;\n"
-  "      flex-wrap: wrap;\n"
-  "      gap: 9px;\n"
-  "      padding: 13px 22px;\n"
-  "      border-top: 1px solid var(--rule);\n"
-  "      background: #191a1e;\n"
-  "    }\n"
-  "\n"
-  "    .main-actions {\n"
-  "      display: flex;\n"
-  "      flex-wrap: wrap;\n"
-  "      gap: 7px;\n"
-  "    }\n"
-  "\n"
-  "    button, .download {\n"
-  "      min-height: 34px;\n"
-  "      padding: 6px 11px;\n"
-  "      border: 1px solid #41434b;\n"
-  "      border-radius: 5px;\n"
-  "      background: #23252a;\n"
-  "      color: var(--text);\n"
-  "      font: 550 12px/1.3 var(--font);\n"
-  "      white-space: nowrap;\n"
-  "      opacity: 1;\n"
-  "      cursor: pointer;\n"
-  "    }\n"
-  "\n"
-  "    .download {\n"
-  "      display: inline-flex;\n"
-  "      align-items: center;\n"
-  "      text-decoration: none;\n"
-  "    }\n"
-  "\n"
-  "    button:focus-visible, .download:focus-visible, input:focus-visible {\n"
-  "      outline: 2px solid #aeb8c9;\n"
-  "      outline-offset: 3px;\n"
-  "    }\n"
-  "\n"
-  "    #pmsg, #msg { font-size: 12px; overflow-wrap: anywhere; }\n"
-  "    #pmsg:not(:empty) { margin-top: 8px; }\n"
-  "    #msg:not(:empty) { padding: 9px 22px 13px; }\n"
-  "\n"
-  "    button.primary {\n"
-  "      border-color: #bbc0c7;\n"
-  "      background: #ced2d8;\n"
-  "      color: #202127;\n"
-  "      font-weight: 650;\n"
-  "    }\n"
-  "\n"
-  "    button.revert {\n"
-  "      padding-inline: 0;\n"
-  "      border-color: transparent;\n"
-  "      background: transparent;\n"
-  "      color: var(--danger);\n"
-  "    }\n"
-  "\n"
-  "    @media (max-width: 740px) {\n"
-  "      .status-data {\n"
-  "        grid-template-columns: minmax(100px, .55fr) minmax(0, 1fr);\n"
-  "        grid-template-rows: none;\n"
-  "        grid-auto-flow: row;\n"
-  "      }\n"
-  "    }\n"
-  "\n"
-  "    @media (max-width: 700px) {\n"
-  "      .shell { width: calc(100% - 40px); }\n"
-  "      .settings-row { grid-template-columns: minmax(115px, .62fr) minmax(0, 1.7fr); }\n"
-  "    }\n"
-  "\n"
-  "    @media (max-width: 520px) {\n"
-  "      .shell { width: calc(100% - 28px); }\n"
-  "      main { padding-block: 27px 28px; }\n"
-  "      .connection { margin-top: 17px; padding: 12px; }\n"
-  "      .settings-row { grid-template-columns: minmax(0, 1fr); gap: 12px; padding: 16px; }\n"
-  "      .settings-actions { padding: 12px 16px; }\n"
-  "      button, .download { min-height: 37px; }\n"
-  "    }\n"
-  "\n"
-  "    @media (max-width: 360px) {\n"
-  "      .key-field { grid-template-columns: minmax(96px, .55fr) minmax(0, 1fr); gap: 7px; }\n"
-  "    }\n"
-  "  \n"
-  "  </style>\n"
-  "</head>\n"
-  "<body>\n"
-  "  <main class=\"shell\">\n"
-  "    <h1>qRemoteLan - Native Remote Play enabler for Portal</h1>\n"
-  "    <section class=\"connection\" aria-labelledby=\"status-title\">\n"
-  "      <div class=\"connection-heading\">\n"
-  "        <h2 id=\"status-title\">Status</h2>\n"
-  "        <span class=\"device-pair\">PS Portal · PS5</span>\n"
-  "      </div>\n"
-  "      <div class=\"kv status-data\" id=\"st\"></div>\n"
-  "    </section>\n"
-  "\n"
-  "    <div class=\"settings\">\n"
-  "      <section class=\"settings-row\" aria-labelledby=\"profile-title\">\n"
-  "        <h2 id=\"profile-title\">Console profile</h2>\n"
-  "        <div>\n"
-  "          <div class=\"kv profile-data\" id=\"pf\"></div>\n"
-  "          <div class=\"profile-actions\">\n"
-  "            <a href='/data.bin' download='data.bin' class='download'>Download profile</a>\n"
-  "            <button onclick='gen()'>Generate new keys</button>\n"
-  "          </div>\n"
-  "          <div id=\"pmsg\" role=\"status\"></div>\n"
-  "        </div>\n"
-  "      </section>\n"
-  "\n"
-  "      <section class=\"settings-row\" aria-labelledby=\"keys-title\">\n"
-  "        <h2 id=\"keys-title\">Portal pairing keys</h2>\n"
-  "        <div>\n"
-  "          <div class=\"key-fields\">\n"
-  "            <div class=\"key-field\">\n"
-  "              <label for=\"rk\">Registration key</label>\n"
-  "              <input id='rk' maxlength='16' placeholder='a1b2c3d4' autocomplete='off' spellcheck='false'>\n"
-  "            </div>\n"
-  "            <div class=\"key-field\">\n"
-  "              <label for=\"rp\">Remote Play key</label>\n"
-  "              <input id='rp' maxlength='40' placeholder='00112233445566778899aabbccddeeff' autocomplete='off' spellcheck='false'>\n"
-  "            </div>\n"
-  "          </div>\n"
-  "          <p class=\"key-note\">Keep your pairing keys private.</p>\n"
-  "        </div>\n"
-  "      </section>\n"
-  "\n"
-  "      <div class=\"settings-actions\">\n"
-  "        <button onclick='undo()' class='revert'>Revert patch</button>\n"
-  "        <div class=\"main-actions\">\n"
-  "          <button onclick='rePatch()'>Reapply patch</button>\n"
-  "          <button onclick='apply()' class='primary'>Apply changes</button>\n"
-  "        </div>\n"
-  "      </div>\n"
-  "      <div id=\"msg\" role=\"status\"></div>\n"
-  "    </div>\n"
-  "  </main>\n"
-  "  <script>async function j(u){const r=await fetch(u);return await r.json()}function el(id){return document.getElementById(id)}function show(s){ let h=''; h+='<span>Process</span><span class='+(s.found?'ok':'bad')+'>'+(s.found?('SceRemotePlay pid '+s.pid+' &nbsp; base '+s.base):'not found')+'</span>'; h+='<span>Gate patch</span><span class='+(s.patched?'ok':(s.orig?'warn':'bad'))+'>'+(s.patched?('applied ('+(s.gate_scan||'ok')+' +'+s.gate_off+')'):(s.orig?'not applied':(s.gate_scan==='none'?'no gate match on this firmware':'unexpected bytes: '+s.gate)))+'</span>'; h+='<span>NVS slot</span><span>'+(s.slot||'-')+(s.slot_dwc?' (DWC)':' (empty)')+'</span>'; if(s.slot){h+='<span>Registkey</span><span>'+s.registkey+'</span><span>RP-Key</span><span style='font-size:.78rem;word-break:break-all'>'+s.rpkey+'</span>'} el('st').innerHTML=h; let p=''; p+='<span>Name</span><span>'+s.name+' ('+s.name_src+')</span>'; p+='<span>MAC</span><span>'+s.mac+' ('+s.mac_src+')</span>'; if(s.duid){p+='<span>DUID</span><span style=\"font-size:.72rem;word-break:break-all\">'+s.duid+'</span>'} el('pf').innerHTML=p; if(document.activeElement!==el('rk')&&document.activeElement!==el('rp')){if(s.registkey&&el('rk').value==='')el('rk').value=s.registkey.replace(/^0x0*/,'').padStart(8,'0');if(s.rpkey&&el('rp').value==='')el('rp').value=s.rpkey}}async function refresh(){try{show(await j('/status'))}catch(e){}}async function apply(){el('msg').textContent='applying...';try{const s=await j('/apply?registkey='+encodeURIComponent(el('rk').value)+'&rpkey='+encodeURIComponent(el('rp').value));el('msg').textContent=s.ok?('OK — slot '+s.slot+', patch '+(s.patched?'applied':'not applied')):('ERROR: '+(s.error||'?'))}catch(e){el('msg').textContent='network error'}refresh()}async function rePatch(){el('msg').textContent='...';try{const s=await j('/patch');el('msg').textContent=s.ok?'patch applied':'ERROR: '+(s.error||'?')}catch(e){}refresh()}async function undo(){try{const s=await j('/undo');el('msg').textContent=s.ok?'patch reverted':'ERROR: '+(s.error||'?')}catch(e){}refresh()}async function gen(){el('pmsg').textContent='generating new keys...';try{const s=await j('/gen');el('pmsg').textContent=s.ok?('new keys: '+s.registkey+' / '+s.rpkey):('ERROR: '+(s.error||'?'));if(s.ok){el('rk').value=s.registkey;el('rp').value=s.rpkey}refresh()}catch(e){el('pmsg').textContent='network error'}}refresh();setInterval(refresh,3000);</script>\n"
-  "</body>\n"
-  "</html>\n";
+#include "ui_html.h"
 
 // ------------------------------------------------------------------ handlers
 static void handle_status(int fd, struct sbuf *b) {
@@ -1450,6 +1357,120 @@ static void handle_patch(int fd, struct sbuf *b) {
   send_sbuf(fd, b);
 }
 
+static int save_open_browser_conf(int val) {
+  char out[4096];
+  size_t olen = 0;
+  int replaced = 0;
+  FILE *f = fopen(EN_CONF_PATH, "r");
+  if (f) {
+    char line[256];
+    while (fgets(line, sizeof(line), f)) {
+      char copy[256];
+      snprintf(copy, sizeof(copy), "%s", line);
+      char *eq = strchr(copy, '=');
+      int is_ob = 0;
+      if (eq) {
+        *eq = 0;
+        char *k = copy;
+        while (*k && isspace((unsigned char)*k)) k++;
+        char *ke = k + strlen(k);
+        while (ke > k && isspace((unsigned char)ke[-1])) *--ke = 0;
+        if (!strcmp(k, "open_browser")) is_ob = 1;
+      }
+      if (is_ob) {
+        if (!replaced) {
+          int n = snprintf(out + olen, sizeof(out) - olen, "open_browser=%d\n", val ? 1 : 0);
+          if (n > 0 && olen + (size_t)n < sizeof(out)) olen += (size_t)n;
+          replaced = 1;
+        }
+      } else {
+        size_t ll = strlen(line);
+        if (olen + ll < sizeof(out) - 32) {
+          memcpy(out + olen, line, ll);
+          olen += ll;
+        }
+      }
+    }
+    fclose(f);
+  }
+  if (!replaced) {
+    if (olen > 0 && out[olen - 1] != '\n' && olen + 1 < sizeof(out)) out[olen++] = '\n';
+    int n = snprintf(out + olen, sizeof(out) - olen, "open_browser=%d\n", val ? 1 : 0);
+    if (n > 0 && olen + (size_t)n < sizeof(out)) olen += (size_t)n;
+  }
+  out[olen] = 0;
+  FILE *wf = fopen(EN_CONF_PATH, "w");
+  if (!wf) return -1;
+  size_t w = fwrite(out, 1, olen, wf);
+  fclose(wf);
+  return (w == olen) ? 0 : -1;
+}
+
+static void handle_config(int fd, struct sbuf *b, const char *q) {
+  char obs[16] = {0};
+  if (get_param(q, "open_browser", obs, sizeof(obs)) && obs[0]) {
+    int v = (!strcmp(obs, "0") || !strcmp(obs, "false")) ? 0 : 1;
+    g_open_browser = v;
+    int rc = save_open_browser_conf(v);
+    logmsg("config: open_browser=%d saved_rc=%d\n", g_open_browser, rc);
+    sb_addf(b, "{\"ok\":%s,\"open_browser\":%s}", rc == 0 ? "true" : "false", g_open_browser ? "true" : "false");
+    send_sbuf(fd, b);
+    return;
+  }
+  sb_addf(b, "{\"ok\":true,\"open_browser\":%s}", g_open_browser ? "true" : "false");
+  send_sbuf(fd, b);
+}
+
+static void handle_diag(int fd, struct sbuf *b) {
+  struct patch_state ps;
+  get_patch_state(&ps);
+  const char *scan_s = ps.scan_mode == 1 ? "exact" : (ps.scan_mode == 2 ? "pattern" : (ps.scan_mode == 3 ? "pattern-v2" : "none"));
+  const char *kind_s = ps.gate_kind == 1 ? "short" : (ps.gate_kind == 2 ? "near" : "none");
+  sb_addf(b, "{\"ok\":true,\"pid\":%d,\"gate_scan\":\"%s\",\"gate_kind\":\"%s\",\"gate_off\":\"0x%zx\",\"patched\":%s,\"exec_segs\":[",
+          (int)ps.pid, scan_s, kind_s, ps.gate_off, ps.patched ? "true" : "false");
+  struct exec_seg segs[MAX_EXEC_SEGS];
+  int nsegs = (ps.pid >= 0) ? proc_list_exec_segs(ps.pid, segs, MAX_EXEC_SEGS) : 0;
+  for (int i = 0; i < nsegs && i < 12; i++) {
+    sb_addf(b, "%s{\"i\":%d,\"base\":\"0x%llx\",\"size\":\"0x%zx\",\"prot\":%d}",
+            i ? "," : "", i, (unsigned long long)segs[i].base, segs[i].size, segs[i].prot);
+  }
+  sb_addf(b, "],\"hits_80fc1021\":[");
+  const size_t chunk_sz = 262144;
+  const size_t overlap = 64;
+  unsigned char *buf = (nsegs > 0) ? (unsigned char *)malloc(chunk_sz + overlap) : NULL;
+  int n80 = 0;
+  if (buf) {
+    for (int s = 0; s < nsegs && s < 4 && n80 < 16; s++) {
+      size_t last_abs = (size_t)-1;
+      for (size_t off = 0; off < segs[s].size && n80 < 16; off += chunk_sz) {
+        size_t roff = (off >= overlap) ? (off - overlap) : 0;
+        size_t want = (off + chunk_sz <= segs[s].size) ? (off + chunk_sz - roff) : (segs[s].size - roff);
+        if (want > chunk_sz + overlap) want = chunk_sz + overlap;
+        if (read_mem(ps.pid, segs[s].base + roff, buf, want) != 0) continue;
+        for (size_t i = 0; i + 4 <= want && n80 < 16; i++) {
+          if (buf[i] == 0x21 && buf[i + 1] == 0x10 && buf[i + 2] == 0xfc && buf[i + 3] == 0x80) {
+            size_t abs_off = roff + i;
+            if (abs_off == last_abs) continue;
+            last_abs = abs_off;
+            size_t pstart = (i >= 48) ? (i - 48) : 0;
+            size_t plen = i - pstart;
+            size_t qlen = (i + 4 + 16 <= want) ? 16 : (want - (i + 4));
+            sb_addf(b, "%s{\"seg\":%d,\"off\":\"0x%zx\",\"pre\":\"", n80 ? "," : "", s, abs_off);
+            sb_add_hex(b, buf + pstart, plen);
+            sb_addf(b, "\",\"post\":\"");
+            sb_add_hex(b, buf + i + 4, qlen);
+            sb_addf(b, "\"}");
+            n80++;
+          }
+        }
+      }
+    }
+    free(buf);
+  }
+  sb_addf(b, "]}");
+  send_sbuf(fd, b);
+}
+
 static void handle_undo(int fd, struct sbuf *b) {
   int rc = undo_patch();
   struct patch_state ps;
@@ -1503,6 +1524,10 @@ static void handle_client(int c) {
     handle_patch(c, &b);
   } else if (!strcmp(target, "/undo")) {
     handle_undo(c, &b);
+  } else if (!strcmp(target, "/config")) {
+    handle_config(c, &b, q);
+  } else if (!strcmp(target, "/diag")) {
+    handle_diag(c, &b);
   } else {
     send_simple(c, 404, "text/plain", "not found\n");
   }
@@ -1523,11 +1548,13 @@ static void auto_config(void) {
     while (*k && isspace((unsigned char)*k)) k++;
     char *ke = k + strlen(k);
     while (ke > k && isspace((unsigned char)ke[-1])) *--ke = 0;
+    while (*v && isspace((unsigned char)*v)) v++;
     char *ve = v + strlen(v);
     while (ve > v && isspace((unsigned char)ve[-1])) *--ve = 0;
     if (!strcmp(k, "registkey")) snprintf(rk, sizeof(rk), "%s", v);
     else if (!strcmp(k, "rpkey")) snprintf(rp, sizeof(rp), "%s", v);
     else if (!strcmp(k, "slot")) snprintf(slot_s, sizeof(slot_s), "%s", v);
+    else if (!strcmp(k, "open_browser")) g_open_browser = (!strcmp(v, "0") || !strcmp(v, "false")) ? 0 : 1;
   }
   fclose(f);
   if (rk[0] && rp[0]) {
@@ -1541,7 +1568,15 @@ static void auto_config(void) {
 
 int main(int argc, char **argv) {
   unsigned short port = EN_PORT_DEFAULT;
-  if (argc >= 3 && !strcmp(argv[1], "--port")) port = (unsigned short)atoi(argv[2]);
+  int cli_no_browser = 0;
+  for (int i = 1; i < argc; i++) {
+    if (!strcmp(argv[i], "--port") && i + 1 < argc) {
+      port = (unsigned short)atoi(argv[++i]);
+    } else if (!strcmp(argv[i], "--no-browser")) {
+      cli_no_browser = 1;
+    }
+  }
+  g_port = port;
 
   g_log = fopen(EN_LOG_PATH, "a");
   signal(SIGPIPE, SIG_IGN);
@@ -1555,6 +1590,10 @@ int main(int argc, char **argv) {
   int pr = apply_patch(&was);
   if (pr != 0) logmsg("startup patch rc=%d\n", pr);
   auto_config();
+  if (cli_no_browser) g_open_browser = 0;
+
+  char lan_ip[INET_ADDRSTRLEN] = {0};
+  get_local_ipv4(lan_ip, sizeof(lan_ip));
 
   int s = socket(AF_INET, SOCK_STREAM, 0);
   if (s < 0) { logmsg("socket failed errno=%d\n", errno); return 1; }
@@ -1565,15 +1604,40 @@ int main(int argc, char **argv) {
   a.sin_family = AF_INET;
   a.sin_addr.s_addr = htonl(INADDR_ANY);
   a.sin_port = htons(port);
-  if (bind(s, (struct sockaddr *)&a, sizeof(a)) != 0 || listen(s, 16) != 0) {
-    logmsg("bind/listen failed errno=%d\n", errno);
+  if (bind(s, (struct sockaddr *)&a, sizeof(a)) != 0) {
+    int be = errno;
+    logmsg("bind failed errno=%d\n", be);
+    close(s);
+    if (be == EADDRINUSE) {
+      if (lan_ip[0]) ps5_notify("qRemoteLan already running\nhttp://%s:%u", lan_ip, (unsigned)port);
+      else ps5_notify("qRemoteLan already running (port %u)", (unsigned)port);
+      if (g_open_browser) launch_browser_now(port);
+      return 0;
+    }
+    ps5_notify("qRemoteLan error: port %u unavailable", (unsigned)port);
+    return 1;
+  }
+  if (listen(s, 16) != 0) {
+    logmsg("listen failed errno=%d\n", errno);
     close(s);
     return 1;
   }
-  logmsg("listening on 0.0.0.0:%u\n", (unsigned)port);
+  logmsg("listening on 0.0.0.0:%u (lan_ip=%s open_browser=%d)\n",
+         (unsigned)port, lan_ip[0] ? lan_ip : "none", g_open_browser);
+  if (pr == 0) {
+    if (lan_ip[0]) ps5_notify("qRemoteLan ready\nhttp://%s:%u", lan_ip, (unsigned)port);
+    else ps5_notify("qRemoteLan ready (port %u)", (unsigned)port);
+  } else {
+    if (lan_ip[0]) ps5_notify("qRemoteLan started (enable Remote Play)\nhttp://%s:%u", lan_ip, (unsigned)port);
+    else ps5_notify("qRemoteLan started (enable Remote Play)");
+  }
+  if (g_open_browser) launch_browser_async(port);
   for (;;) {
     int c = accept(s, NULL, NULL);
     if (c < 0) { if (errno == EINTR) continue; continue; }
+    struct timeval rtv = {2, 0}, stv = {5, 0};
+    setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, &rtv, sizeof(rtv));
+    setsockopt(c, SOL_SOCKET, SO_SNDTIMEO, &stv, sizeof(stv));
     handle_client(c);
     close(c);
   }
