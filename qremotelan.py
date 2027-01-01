@@ -446,6 +446,13 @@ def wait_for_ps5(explicit_ip=None, port=PS5_PORT_DEFAULT):
         st = ps5_get_json(ip, "/status", port=port)
 
     if not st.get("found"):
+        pid = st.get("pid", -1)
+        if isinstance(pid, int) and pid > 0:
+            raise RuntimeError(
+                "PS5 payload at %s:%d found SceRemotePlay (pid=%d), but could not locate its executable segment "
+                "(base=%s, text_size=%s, exec_segs=%s). Make sure you loaded the latest ps5/dist/qremotelan.elf."
+                % (ip, port, pid, st.get("base"), st.get("text_size"), st.get("exec_segs"))
+            )
         raise RuntimeError(
             "PS5 payload at %s:%d is running, but SceRemotePlay process was not found "
             "(make sure Remote Play is enabled in PS5 Settings -> System -> Remote Play)." % (ip, port)
@@ -1092,11 +1099,13 @@ def cmd_status(args):
     if ps5_ip:
         st = ps5_get_json(ps5_ip, "/status", port=args.ps5_port)
         print(
-            "PS5 payload      : %s:%d (name=%s, patched=%s, gate=%s/%s, slot_dwc=%s)"
+            "PS5 payload      : %s:%d (name=%s, pid=%s, base=%s, patched=%s, gate=%s/%s, slot_dwc=%s)"
             % (
                 ps5_ip,
                 args.ps5_port,
                 st.get("name"),
+                st.get("pid"),
+                st.get("base") or "?",
                 st.get("patched"),
                 st.get("gate_scan") or "?",
                 st.get("gate_off") or "?",

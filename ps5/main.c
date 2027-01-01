@@ -77,9 +77,9 @@
 #define RP_COMM "SceRemotePlay"
 #define MAIN_TEXT_SIZE_1340 0x46c000ULL
 #define OFF_GATE_1340 0x4320aULL
-#define MAIN_TEXT_MIN_SIZE 0x100000ULL
+#define MAIN_TEXT_MIN_SIZE 0x80000ULL
 #define MAIN_TEXT_MAX_SIZE 0x2000000ULL
-#define MAIN_EXEC_MAX_BASE 0x10000000ULL
+#define MAX_EXEC_SEGS 64
 static const unsigned char GATE_ORIG_1340[6]  = {0x75, 0x1f, 0x83, 0xbb, 0x58, 0x04};
 static const unsigned char GATE_PATCH_1340[6] = {0xeb, 0x1f, 0x90, 0x90, 0x90, 0x90};
 
@@ -254,19 +254,32 @@ static pid_t find_proc_pid(const char *comm) {
   return found;
 }
 
-static int proc_find_main_text(pid_t pid, uintptr_t *base_out, size_t *size_out) {
-  *base_out = 0;
-  *size_out = 0;
+struct exec_seg {
+  uintptr_t base;
+  size_t size;
+  int prot;
+};
+
+static int exec_seg_better(const struct exec_seg *a, const struct exec_seg *b) {
+  int a_exact = (!(a->prot & 1) && a->size == MAIN_TEXT_SIZE_1340);
+  int b_exact = (!(b->prot & 1) && b->size == MAIN_TEXT_SIZE_1340);
+  if (a_exact != b_exact) return a_exact > b_exact;
+  int a_xo = !(a->prot & 1);
+  int b_xo = !(b->prot & 1);
+  if (a_xo != b_xo) return a_xo > b_xo;
+  if (a->base != b->base) return a->base < b->base;
+  return a->size > b->size;
+}
+
+static int proc_list_exec_segs(pid_t pid, struct exec_seg *out, int max_out) {
   int mib[4] = {1, 14, 32, 0}; // CTL_KERN, KERN_PROC, KERN_PROC_VMMAP, pid
   mib[3] = (int)pid;
   size_t size = 0;
-  if (sysctl(mib, 4, NULL, &size, NULL, 0) || size == 0) return -1;
+  if (sysctl(mib, 4, NULL, &size, NULL, 0) || size == 0) return 0;
   void *buf = malloc(size);
-  if (!buf) return -1;
-  if (sysctl(mib, 4, buf, &size, NULL, 0)) { free(buf); return -1; }
-  uintptr_t best_base = 0;
-  size_t best_size = 0;
-  int best_exact = 0;
+  if (!buf) return 0;
+  if (sysctl(mib, 4, buf, &size, NULL, 0)) { free(buf); return 0; }
+  int n = 0;
   unsigned char *p = (unsigned char *)buf, *end = p + size;
   while (p + 4 <= end) {
     struct kinfo_vmentry *kv = (struct kinfo_vmentry *)p;
@@ -276,23 +289,37 @@ static int proc_find_main_text(pid_t pid, uintptr_t *base_out, size_t *size_out)
     uintptr_t st = (uintptr_t)kv->kve_start;
     uintptr_t en = (uintptr_t)kv->kve_end;
     size_t seg_sz = (en > st) ? (size_t)(en - st) : 0;
-    // Main binary .text: executable, non-writable, low base (< 256 MB, excluding high .sprx libs)
-    if ((prot & 4) && !(prot & 2) && st < MAIN_EXEC_MAX_BASE &&
+    // Executable, non-writable mappings (no upper base cap: PS5 ASLR maps main .text
+    // well above 0x10000000, e.g. 0x45834000 or higher).
+    if ((prot & 4) && !(prot & 2) &&
         seg_sz >= MAIN_TEXT_MIN_SIZE && seg_sz <= MAIN_TEXT_MAX_SIZE) {
-      int is_exact = (!(prot & 1) && seg_sz == MAIN_TEXT_SIZE_1340);
-      if (is_exact || (!best_exact && seg_sz > best_size)) {
-        best_base = st;
-        best_size = seg_sz;
-        best_exact = is_exact;
+      struct exec_seg cand;
+      cand.base = st;
+      cand.size = seg_sz;
+      cand.prot = prot;
+      if (n < max_out) {
+        out[n++] = cand;
+      } else {
+        int worst = 0;
+        for (int i = 1; i < n; i++) {
+          if (exec_seg_better(&out[worst], &out[i])) worst = i;
+        }
+        if (exec_seg_better(&cand, &out[worst])) out[worst] = cand;
       }
     }
     p += ss;
   }
   free(buf);
-  if (!best_base) return -1;
-  *base_out = best_base;
-  *size_out = best_size;
-  return 0;
+  for (int i = 1; i < n; i++) {
+    struct exec_seg key = out[i];
+    int j = i - 1;
+    while (j >= 0 && exec_seg_better(&key, &out[j])) {
+      out[j + 1] = out[j];
+      j--;
+    }
+    out[j + 1] = key;
+  }
+  return n;
 }
 
 static int read_mem(pid_t pid, uintptr_t addr, void *buf, size_t len) {
@@ -378,8 +405,8 @@ static int nvs_write_blob16(unsigned long long addr, const unsigned char in[16])
 // ------------------------------------------------------------------ gate patch
 // Multi-firmware SupportCmd gate finder:
 //   Looks for the unique 32-bit immediate 109999 (0x0001adaf -> af ad 01 00) followed
-//   within 4..24 bytes by the rejection code 0x80fc1021 (21 10 fc 80), and walks back
-//   4..32 bytes to `cmp r32, 0x0a` (83 f8..ff 0a) + short branch `jne/jmp +disp`
+//   within 4..36 bytes by the rejection code 0x80fc1021 (21 10 fc 80), and walks back
+//   4..48 bytes to `cmp r32, 0x0a` (83 f8..ff 0a) + short branch `jne/jmp +disp`
 //   (75/eb disp) whose target lands strictly past the 0x80fc1021 constant.
 static void scan_gate_chunk(const unsigned char *buf, size_t len, size_t chunk_off,
                             size_t *found_off, unsigned char *found_disp, int *matches) {
@@ -388,7 +415,7 @@ static void scan_gate_chunk(const unsigned char *buf, size_t len, size_t chunk_o
     if (buf[i] != 0xaf || buf[i + 1] != 0xad || buf[i + 2] != 0x01 || buf[i + 3] != 0x00)
       continue;
     size_t err_pos = 0;
-    size_t j_end = (i + 24 <= len - 4) ? (i + 24) : (len - 4);
+    size_t j_end = (i + 36 <= len - 4) ? (i + 36) : (len - 4);
     for (size_t j = i + 4; j <= j_end; j++) {
       if (buf[j] == 0x21 && buf[j + 1] == 0x10 && buf[j + 2] == 0xfc && buf[j + 3] == 0x80) {
         err_pos = j;
@@ -396,13 +423,13 @@ static void scan_gate_chunk(const unsigned char *buf, size_t len, size_t chunk_o
       }
     }
     if (!err_pos) continue;
-    size_t k_min = (i > 32) ? (i - 32) : 3;
+    size_t k_min = (i > 48) ? (i - 48) : 3;
     if (k_min < 3) k_min = 3;
     for (size_t k = i - 4; k >= k_min; k--) {
       if (buf[k - 3] == 0x83 && (buf[k - 2] & 0xf8) == 0xf8 && buf[k - 1] == 0x0a &&
           (buf[k] == 0x75 || buf[k] == 0xeb)) {
         unsigned char disp = buf[k + 1];
-        if (disp >= 0x0c && disp <= 0x60 && (k + 2 + (size_t)disp) > (err_pos + 4)) {
+        if (disp >= 0x0a && disp <= 0x70 && (k + 2 + (size_t)disp) > (err_pos + 4)) {
           size_t abs_off = chunk_off + k;
           if (*matches == 0 || *found_off != abs_off) {
             *found_off = abs_off;
@@ -423,15 +450,12 @@ static size_t g_gate_text_sz = 0;
 static size_t g_gate_off = 0;
 static unsigned char g_gate_disp = 0;
 static int g_gate_mode = 0; // 0=none, 1=exact-1340, 2=pattern
+static pid_t g_miss_logged_pid = -1;
 
-static int resolve_gate(pid_t pid, uintptr_t base, size_t text_sz,
-                        size_t *off_out, unsigned char *disp_out, int *mode_out) {
-  if (g_gate_mode && g_gate_pid == pid && g_gate_base == base && g_gate_text_sz == text_sz) {
-    *off_out = g_gate_off;
-    *disp_out = g_gate_disp;
-    *mode_out = g_gate_mode;
-    return 0;
-  }
+static int resolve_gate_in_seg(pid_t pid, uintptr_t base, size_t text_sz,
+                               size_t *off_out, unsigned char *disp_out,
+                               int *mode_out, int *matches_out) {
+  if (matches_out) *matches_out = 0;
   // Fast path: known 13.40 offset & bytes (handles both 2-byte and legacy 6-byte patch)
   if (text_sz == MAIN_TEXT_SIZE_1340 && OFF_GATE_1340 + 6 <= text_sz) {
     unsigned char b[6] = {0};
@@ -439,15 +463,16 @@ static int resolve_gate(pid_t pid, uintptr_t base, size_t text_sz,
         (!memcmp(b, GATE_ORIG_1340, 6) ||
          !memcmp(b, GATE_PATCH_1340, 6) ||
          (b[0] == 0xeb && b[1] == 0x1f && !memcmp(b + 2, GATE_ORIG_1340 + 2, 4)))) {
-      g_gate_pid = pid; g_gate_base = base; g_gate_text_sz = text_sz;
-      g_gate_off = (size_t)OFF_GATE_1340; g_gate_disp = 0x1f; g_gate_mode = 1;
-      *off_out = g_gate_off; *disp_out = g_gate_disp; *mode_out = g_gate_mode;
+      if (matches_out) *matches_out = 1;
+      *off_out = (size_t)OFF_GATE_1340;
+      *disp_out = 0x1f;
+      *mode_out = 1;
       return 0;
     }
   }
-  // General multi-firmware scan across SceRemotePlay .text in 256 KiB chunks
+  // General multi-firmware scan across segment in 256 KiB chunks with 128-byte overlap
   const size_t chunk_sz = 262144;
-  const size_t overlap = 64;
+  const size_t overlap = 128;
   unsigned char *buf = (unsigned char *)malloc(chunk_sz + overlap);
   if (!buf) return -1;
   size_t found_off = 0;
@@ -461,22 +486,78 @@ static int resolve_gate(pid_t pid, uintptr_t base, size_t text_sz,
     scan_gate_chunk(buf, want, read_off, &found_off, &found_disp, &matches);
   }
   free(buf);
-  if (matches != 1) {
-    logmsg("scan: gate pattern matches=%d in SceRemotePlay .text (size=0x%zx); aborting safely\n",
-           matches, text_sz);
-    return -1;
+  if (matches_out) *matches_out = matches;
+  if (matches == 1) {
+    *off_out = found_off;
+    *disp_out = found_disp;
+    *mode_out = 2;
+    return 0;
   }
-  g_gate_pid = pid; g_gate_base = base; g_gate_text_sz = text_sz;
-  g_gate_off = found_off; g_gate_disp = found_disp; g_gate_mode = 2;
-  logmsg("scan: unique gate located at +0x%zx (disp=0x%02x, text_size=0x%zx)\n",
-         found_off, (unsigned)found_disp, text_sz);
-  *off_out = g_gate_off; *disp_out = g_gate_disp; *mode_out = g_gate_mode;
-  return 0;
+  return (matches > 1) ? -2 : -1;
+}
+
+static int resolve_gate_segs(pid_t pid, const struct exec_seg *segs, int nsegs,
+                             uintptr_t *base_out, size_t *size_out,
+                             size_t *off_out, unsigned char *disp_out, int *mode_out) {
+  if (g_gate_mode && g_gate_pid == pid) {
+    for (int i = 0; i < nsegs; i++) {
+      if (segs[i].base == g_gate_base && segs[i].size == g_gate_text_sz) {
+        *base_out = g_gate_base;
+        *size_out = g_gate_text_sz;
+        *off_out = g_gate_off;
+        *disp_out = g_gate_disp;
+        *mode_out = g_gate_mode;
+        return 0;
+      }
+    }
+    g_gate_mode = 0;
+  }
+
+  for (int i = 0; i < nsegs; i++) {
+    size_t off = 0;
+    unsigned char disp = 0;
+    int mode = 0;
+    int matches = 0;
+    int rc = resolve_gate_in_seg(pid, segs[i].base, segs[i].size, &off, &disp, &mode, &matches);
+    if (rc == 0) {
+      g_gate_pid = pid;
+      g_gate_base = segs[i].base;
+      g_gate_text_sz = segs[i].size;
+      g_gate_off = off;
+      g_gate_disp = disp;
+      g_gate_mode = mode;
+      logmsg("scan: unique gate located in seg[%d] base=0x%llx size=0x%zx prot=%d at +0x%zx (disp=0x%02x, mode=%d)\n",
+             i, (unsigned long long)segs[i].base, segs[i].size, segs[i].prot,
+             off, (unsigned)disp, mode);
+      *base_out = segs[i].base;
+      *size_out = segs[i].size;
+      *off_out = off;
+      *disp_out = disp;
+      *mode_out = mode;
+      return 0;
+    }
+    if (rc == -2) {
+      logmsg("scan: ambiguous matches=%d in seg[%d] base=0x%llx size=0x%zx; aborting safely\n",
+             matches, i, (unsigned long long)segs[i].base, segs[i].size);
+      return -2;
+    }
+  }
+
+  if (g_miss_logged_pid != pid) {
+    g_miss_logged_pid = pid;
+    logmsg("scan: no gate match across %d executable segments of %s (pid=%d)\n",
+           nsegs, RP_COMM, (int)pid);
+    for (int i = 0; i < nsegs && i < 8; i++) {
+      logmsg("  seg[%d]: base=0x%llx size=0x%zx prot=%d\n",
+             i, (unsigned long long)segs[i].base, segs[i].size, segs[i].prot);
+    }
+  }
+  return -1;
 }
 
 struct patch_state {
   pid_t pid; uintptr_t base; size_t text_sz; size_t gate_off;
-  unsigned char disp; int scan_mode;
+  unsigned char disp; int scan_mode; int exec_segs;
   int found; int gate_found; int patched; int orig; int legacy6;
   char bytes[32];
 };
@@ -484,9 +565,15 @@ static void get_patch_state(struct patch_state *st) {
   memset(st, 0, sizeof(*st));
   st->pid = find_proc_pid(RP_COMM);
   if (st->pid < 0) return;
-  if (proc_find_main_text(st->pid, &st->base, &st->text_sz) != 0) return;
+  struct exec_seg segs[MAX_EXEC_SEGS];
+  int nsegs = proc_list_exec_segs(st->pid, segs, MAX_EXEC_SEGS);
+  st->exec_segs = nsegs;
+  if (nsegs <= 0) return;
   st->found = 1;
-  if (resolve_gate(st->pid, st->base, st->text_sz, &st->gate_off, &st->disp, &st->scan_mode) != 0) return;
+  st->base = segs[0].base;
+  st->text_sz = segs[0].size;
+  if (resolve_gate_segs(st->pid, segs, nsegs, &st->base, &st->text_sz,
+                        &st->gate_off, &st->disp, &st->scan_mode) != 0) return;
   st->gate_found = 1;
   unsigned char b[6] = {0};
   if (read_mem(st->pid, st->base + st->gate_off, b, 6) != 0) return;
@@ -892,8 +979,8 @@ static void add_status_json(struct sbuf *b) {
   struct patch_state ps;
   get_patch_state(&ps);
   const char *scan_s = ps.scan_mode == 1 ? "exact" : (ps.scan_mode == 2 ? "pattern" : "none");
-  sb_addf(b, "{\"ok\":true,\"pid\":%d,\"base\":\"0x%llx\",\"text_size\":\"0x%zx\",\"gate_off\":\"0x%zx\",\"gate_scan\":\"%s\",\"found\":%s,\"patched\":%s,\"orig\":%s,\"gate\":\"%s\"",
-          (int)ps.pid, (unsigned long long)ps.base, ps.text_sz, ps.gate_off, scan_s,
+  sb_addf(b, "{\"ok\":true,\"pid\":%d,\"base\":\"0x%llx\",\"text_size\":\"0x%zx\",\"exec_segs\":%d,\"gate_off\":\"0x%zx\",\"gate_scan\":\"%s\",\"found\":%s,\"patched\":%s,\"orig\":%s,\"gate\":\"%s\"",
+          (int)ps.pid, (unsigned long long)ps.base, ps.text_sz, ps.exec_segs, ps.gate_off, scan_s,
           ps.found ? "true" : "false", ps.patched ? "true" : "false",
           ps.orig ? "true" : "false", ps.bytes);
   // NVS: report the DWC (type 7) slot if any, else the first empty slot

@@ -99,7 +99,10 @@ python3 qremotelan.py unblock-net             # Remove RAM iptables rules live (
 
 ## Changelog
 
-### **v0.2.2b** *(Latest)*
+### **v0.2.3b** *(Latest)*
+- **PS5 payload detection fix**: fixed a regression from `v0.2.0b` where `qremotelan.elf` could fail to locate Remote Play in memory across PS5 firmwares (`11.60`, `13.60`, etc.), and improved PS5 error diagnostics in `qremotelan.py`.
+
+### **v0.2.2b**
 - **Portal 6.0.0 connection fix**: fixed local database queries failing on Portal `6.0.0` (preventing verification errors during injection and empty account fields when connecting to the PS5).
 
 ### **v0.2.1b**
