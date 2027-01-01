@@ -258,12 +258,14 @@ frida_java_bridge_default.perform(function() {
     }
     return out;
   }
+  var DEFAULT_ACCOUNT_ID = '1000000000000000001';
+  var DEFAULT_ONLINE_ID = 'Player';
   function makeOfflineUiClaims() {
     var region = (acct.region || 'us');
     var lang = (acct.language || 'en');
     var payload = {
-      sub: acct.accountId || '0',
-      online_id: acct.onlineId || 'offline',
+      sub: acct.accountId || DEFAULT_ACCOUNT_ID,
+      online_id: acct.onlineId || DEFAULT_ONLINE_ID,
       comm_domain: 'np',
       legal_country: region.toUpperCase(),
       locale: lang + '-' + region.toUpperCase(),
@@ -277,7 +279,7 @@ frida_java_bridge_default.perform(function() {
   function offlineUiSessionStub() {
     var map = Args.createMap();
     map.putString('access_token', '00000000-0000-4000-8000-000000000000');
-    map.putString('user_id', acct.accountId || '0');
+    map.putString('user_id', acct.accountId || DEFAULT_ACCOUNT_ID);
     map.putDouble('expiry_date', Date.now() + 3600000);
     map.putString('id_token', makeOfflineUiClaims());
     return map;
@@ -336,9 +338,9 @@ frida_java_bridge_default.perform(function() {
     connOv.implementation = function(accountId, accessToken, duid, legalCountry, onlineId, commDomain, pauseMode, b1, b2, b3, promise) {
       var running = mgrRunning(this);
       var a0 = sstr(accountId), cp = sstr(legalCountry), oi = sstr(onlineId), cd = sstr(commDomain);
-      var aId = a0 || acct.accountId;
+      var aId = a0 || acct.accountId || DEFAULT_ACCOUNT_ID;
       var country = cp || acct.region || 'us';
-      var online = oi || acct.onlineId;
+      var online = oi || acct.onlineId || DEFAULT_ONLINE_ID;
       var comm = cd || 'np';
       emit({t: 'HOOK_CONNECT', running: running, accountId: a0, country: cp, onlineId: oi, commDomain: cd,
             token: sstr(accessToken).substring(0, 24), duid: sstr(duid),

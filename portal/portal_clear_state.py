@@ -68,9 +68,6 @@ def run_messages(device, src, timeout=15.0):
 
 
 def clear_state_src(key_class="auto"):
-    cgs = ('{"cgsStatus":0,"isNetworkQualityLow":false,"gameTitle":"","iconUri":"",'
-           '"maxResolution":1080,"hqMode":0}')
-    quick = '{"mode":"home","isHQModeSupported":true}'
     rp = {
         "remotePlayState": "Idle",
         "isNetworkQualityLow": False,
@@ -80,17 +77,7 @@ def clear_state_src(key_class="auto"):
         "selectedConsoleTitle": "",
         "bitrateMode": "High",
     }
-    import xml.sax.saxutils as sx
     rp_s = json.dumps(rp, separators=(",", ":"))
-    xml = (
-        "<?xml version='1.0' encoding='utf-8' standalone='yes' ?>\n"
-        "<map>\n"
-        '    <string name="CGSState">%s</string>\n'
-        '    <string name="QuickMenuState">%s</string>\n'
-        '    <string name="RemotePlayState">%s</string>\n'
-        "</map>\n" % (sx.escape(cgs), sx.escape(quick), sx.escape(rp_s))
-    )
-    xmlhex = ",".join(str(b) for b in xml.encode("utf-8"))
     tail = r"""
 init_frida_java_bridge();
 (function() {
@@ -164,13 +151,13 @@ init_frida_java_bridge();
       var db2 = openCipherDb(base + '/databases/core_cache.db', pass, 0);
       send({t: 'DEL_CACHE', v: ex(db2, "DELETE FROM core_cache WHERE module='rn-remote-play-host-info-context'")});
       try { db2.close(); } catch (e) {}
-      var XMLHEX = "__XMLHEX__";
-      var xnums = XMLHEX.split(',').map(function(x) { return parseInt(x, 10); });
-      var xarr = J.array('byte', xnums);
-      var fos = J.use('java.io.FileOutputStream').$new(base + '/shared_prefs/qmaster.xml');
-      fos.write(xarr);
-      fos.close();
-      send({t: 'W_XML', n: xnums.length});
+      var SP = J.use('android.content.SharedPreferences');
+      var SPEd = J.use('android.content.SharedPreferences$Editor');
+      var sp = J.cast(ctx.getSharedPreferences('qmaster', 0), SP);
+      var ed = J.cast(sp.edit(), SPEd);
+      ed.putString('RemotePlayState', __RP_CLEAR__);
+      var xmlOk = ed.commit();
+      send({t: 'W_XML', v: xmlOk ? 'ok' : 'ERR:SharedPreferences.commit returned false'});
       try {
         var F = J.use('java.io.File');
         var f = F.$new(base + '/files/data.bin');
@@ -185,7 +172,7 @@ init_frida_java_bridge();
 })();
 """
     # The Frida Java bridge prefix opens an IIFE that must be closed at the end.
-    return prefix() + "\n" + tail.replace("__XMLHEX__", xmlhex).replace("__KEY_CLASS__", json.dumps(key_class)) + "\n})();\n"
+    return prefix() + "\n" + tail.replace("__RP_CLEAR__", json.dumps(rp_s)).replace("__KEY_CLASS__", json.dumps(key_class)) + "\n})();\n"
 
 
 def main():
@@ -200,7 +187,7 @@ def main():
         print("ERROR: failed to clear PS5 state in Qmaster", file=sys.stderr)
         return 2
     # Missing-table errors are acceptable on an already clean Qmaster state.
-    for k in ("DEL_DUID", "DEL_HAS", "DEL_CACHE"):
+    for k in ("DEL_DUID", "DEL_HAS", "DEL_CACHE", "W_XML"):
         v = str(res.get(k, {}).get("v", ""))
         if v.startswith("ERR:") and "no such table" not in v.lower():
             print("ERROR: %s -> %s" % (k, v), file=sys.stderr)

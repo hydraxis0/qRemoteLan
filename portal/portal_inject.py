@@ -341,12 +341,7 @@ def build_container(tlv, key):
     return out
 
 
-def xml_escape(s):
-    return (s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
-             .replace('"', "&quot;"))
-
-
-def build_qmaster_xml(nickname):
+def build_qmaster_prefs(nickname):
     rp_state = {
         "remotePlayState": "Idle",
         "isNetworkQualityLow": False,
@@ -356,25 +351,21 @@ def build_qmaster_xml(nickname):
         "selectedConsoleTitle": nickname,
         "bitrateMode": "High",
     }
-    rp_s = json.dumps(rp_state, separators=(",", ":"))
-    cgs_s = ('{"cgsStatus":0,"isNetworkQualityLow":false,"gameTitle":"","iconUri":"",'
-             '"maxResolution":1080,"hqMode":0}')
-    quick_s = '{"mode":"home","isHQModeSupported":true}'
-    return (
-        "<?xml version='1.0' encoding='utf-8' standalone='yes' ?>\n"
-        "<map>\n"
-        '    <string name="CGSState">%s</string>\n'
-        '    <string name="QuickMenuState">%s</string>\n'
-        '    <string name="RemotePlayState">%s</string>\n'
-        "</map>\n" % (xml_escape(cgs_s), xml_escape(quick_s), xml_escape(rp_s))
-    )
+    return {
+        "rp_state": json.dumps(rp_state, separators=(",", ":")),
+        "cgs_state": (
+            '{"cgsStatus":0,"isNetworkQualityLow":false,"gameTitle":"","iconUri":"",'
+            '"maxResolution":1080,"hqMode":0}'
+        ),
+        "quick_state": '{"mode":"home","isHQModeSupported":true}',
+    }
 
 
 def sql_escape(s):
     return s.replace("'", "''")
 
 
-def phase_b_src(tlv_info, container, qmaster_xml, key_class=KEY_CLASS_DEFAULT):
+def phase_b_src(tlv_info, container, qmaster_prefs, key_class=KEY_CLASS_DEFAULT):
     duid = tlv_info["duid"]
     name = tlv_info["nickname"]
     now = datetime.datetime.now(datetime.timezone.utc)
@@ -398,7 +389,10 @@ def phase_b_src(tlv_info, container, qmaster_xml, key_class=KEY_CLASS_DEFAULT):
     hexbytes = ",".join(str(b) for b in container)
     payload = {
         "duid": duid, "name": name, "cached": cached_s, "iso": iso,
-        "xml": qmaster_xml, "base": PORTAL_BASE, "key_class": key_class,
+        "rp_state": qmaster_prefs["rp_state"],
+        "cgs_state": qmaster_prefs["cgs_state"],
+        "quick_state": qmaster_prefs["quick_state"],
+        "base": PORTAL_BASE, "key_class": key_class,
     }
     # JS string literals via JSON dumps
     pj = json.dumps(payload)
@@ -459,14 +453,16 @@ __DB_HELPERS__
       fos.write(arr);
       fos.close();
       send({t: 'W_DATA', n: nums.length});
-      // write qmaster.xml (bytes via FileOutputStream: avoids FileWriter overload issues)
-      var XML_HEX = "__XMLHEX__";
-      var xnums = XML_HEX.split(',').map(function(x) { return parseInt(x, 10); });
-      var xarr = J.array('byte', xnums);
-      var fos2 = J.use('java.io.FileOutputStream').$new(P.base + '/shared_prefs/qmaster.xml');
-      fos2.write(xarr);
-      fos2.close();
-      send({t: 'W_XML', n: xnums.length});
+      // update shared_prefs/qmaster.xml atomically via SharedPreferences (preserves other keys + RAM cache)
+      var SP = J.use('android.content.SharedPreferences');
+      var SPEd = J.use('android.content.SharedPreferences$Editor');
+      var sp = J.cast(ctx.getSharedPreferences('qmaster', 0), SP);
+      var ed = J.cast(sp.edit(), SPEd);
+      if (!sp.contains('CGSState')) ed.putString('CGSState', P.cgs_state);
+      if (!sp.contains('QuickMenuState')) ed.putString('QuickMenuState', P.quick_state);
+      ed.putString('RemotePlayState', P.rp_state);
+      var xmlOk = ed.commit();
+      send({t: 'W_XML', v: xmlOk ? 'ok' : 'ERR:SharedPreferences.commit returned false'});
       send({t: 'PHASE_B_DONE'});
     } catch (e) {
       send({t: 'PHASE_B_ERR', e: s(e), st: s(e.stack || '')});
@@ -475,11 +471,9 @@ __DB_HELPERS__
 })();
 })();
 """
-    xmlhex = ",".join(str(b) for b in qmaster_xml.encode("utf-8"))
     tail = (tail.replace("__DB_HELPERS__", JS_DB_HELPERS)
                 .replace("__PAYLOAD__", pj)
-                .replace("__HEX__", hexbytes)
-                .replace("__XMLHEX__", xmlhex))
+                .replace("__HEX__", hexbytes))
     return prefix() + "\n" + tail
 
 
@@ -533,9 +527,9 @@ def main():
     print("688-byte container: sha256=%s" % hashlib.sha256(container).hexdigest())
     print("  header: %s" % container[:32].hex())
 
-    xml = build_qmaster_xml(info["nickname"])
-    resb = run_messages(phase_b_src(info, container, xml, args.key_class), {"PHASE_B_DONE"}, timeout=12)
-    ok = ("PHASE_B_DONE" in resb) and all(resb.get(k, {}).get("v") == "ok" for k in ("U1", "U2", "C1"))
+    prefs = build_qmaster_prefs(info["nickname"])
+    resb = run_messages(phase_b_src(info, container, prefs, args.key_class), {"PHASE_B_DONE"}, timeout=12)
+    ok = ("PHASE_B_DONE" in resb) and all(resb.get(k, {}).get("v") == "ok" for k in ("U1", "U2", "C1", "W_XML"))
     for k in ("U1", "U2", "C1", "V_DUID", "V_CACHE", "W_DATA", "W_XML", "PHASE_B_ERR", "PHASE_B_DONE"):
         if k in resb:
             print("  %-12s %s" % (k, json.dumps(resb[k], ensure_ascii=False)[:220]))

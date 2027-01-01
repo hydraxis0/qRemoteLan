@@ -644,18 +644,23 @@ static int read_slot(int slot, struct nvs_state *st) {
   st->found = 1; st->read_ok = 1;
   return 0;
 }
-// Returns slot (1..32) with type==7 if any; otherwise first empty slot; 0 if none.
+// Returns slot (1..32) with valid type==7 if any; otherwise first empty slot
+// (accepting both 0xffffffff and 0x00000000 initialization); 0 if none.
 static int detect_dwc_slot(int *is_existing) {
-  int empty = 0;
+  int empty_both = 0;
+  int empty_key = 0;
   if (is_existing) *is_existing = 0;
   for (int s = 1; s <= NVS_SLOTS; s++) {
     uint32_t k = 0, t = 0;
     if (nvs_read_dword(NVS_BANK + NVS_OFF_KEY + ((uint64_t)s << 16), &k) != 0) continue;
     if (nvs_read_dword(NVS_BANK + NVS_OFF_TYPE + ((uint64_t)s << 16), &t) != 0) continue;
-    if (t == 7) { if (is_existing) *is_existing = 1; return s; }
-    if (!empty && k == 0xffffffffu) empty = s;
+    if (t == 7 && k != 0u && k != 0xffffffffu) { if (is_existing) *is_existing = 1; return s; }
+    int k_empty = (k == 0xffffffffu || k == 0u);
+    int t_empty = (t == 0xffffffffu || t == 0u);
+    if (!empty_both && k_empty && t_empty) empty_both = s;
+    if (!empty_key && k_empty) empty_key = s;
   }
-  return empty;
+  return empty_both ? empty_both : empty_key;
 }
 
 // Parse registkey string into the dword stored in the PS5 record.
@@ -830,8 +835,15 @@ static void ifaddrs_mac(char *out_mac, size_t outsz, char *out_if, size_t ifsz) 
   }
   freeifaddrs(ifa0);
 }
+static time_t g_ident_last_try = 0;
 static void ensure_identity(int refresh) {
-  if (g_ident.valid && !refresh) return;
+  if (g_ident.valid && !refresh) {
+    if (!strcmp(g_ident.mac_src, "ddp") && !strcmp(g_ident.name_src, "ddp")) return;
+    time_t now = time(NULL);
+    if (now != (time_t)-1 && g_ident_last_try != 0 && (now - g_ident_last_try) < 3) return;
+  }
+  g_ident_last_try = time(NULL);
+  struct console_ident prev = g_ident;
   memset(&g_ident, 0, sizeof(g_ident));
   ddp_get_ident(g_ident.name, sizeof(g_ident.name), g_ident.mac, sizeof(g_ident.mac));
   if (!g_ident.name[0]) {
@@ -851,8 +863,11 @@ static void ensure_identity(int refresh) {
     else { snprintf(g_ident.mac, sizeof(g_ident.mac), "000000000000"); snprintf(g_ident.mac_src, sizeof(g_ident.mac_src), "default"); }
   }
   g_ident.valid = 1;
-  logmsg("identity: name='%s'(%s) mac=%s(%s%s%s)\n", g_ident.name, g_ident.name_src,
-         g_ident.mac, g_ident.mac_src, g_ident.iface[0] ? "/" : "", g_ident.iface);
+  if (!prev.valid || strcmp(prev.name, g_ident.name) || strcmp(prev.mac, g_ident.mac) ||
+      strcmp(prev.name_src, g_ident.name_src) || strcmp(prev.mac_src, g_ident.mac_src)) {
+    logmsg("identity: name='%s'(%s) mac=%s(%s%s%s)\n", g_ident.name, g_ident.name_src,
+           g_ident.mac, g_ident.mac_src, g_ident.iface[0] ? "/" : "", g_ident.iface);
+  }
 }
 
 // ------------------------------------------------------------------ data.bin generator

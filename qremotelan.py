@@ -792,6 +792,16 @@ def log_has_connect(log_path):
     return '"t": "HOOK_CONNECT"' in txt
 
 
+def log_has_already_active(log_path):
+    if not os.path.isfile(log_path):
+        return False
+    try:
+        txt = open(log_path, "r", encoding="utf-8", errors="replace").read()
+    except OSError:
+        return False
+    return '"t": "HOOK_ALREADY_ACTIVE"' in txt
+
+
 # ------------------------------------------------------------------ Commands
 def cmd_download_frida(args):
     ensure_frida_binary(getattr(args, "frida_bin", None))
@@ -983,6 +993,10 @@ def run_home_connect(args, py, adb, frida_path=None):
         else:
             ok("Hooks attached to Qmaster (pid %s)." % ", ".join(str(x) for x in sorted(old_pids)))
 
+        if not need_restart and log_has_already_active(hook_log):
+            log("Resident hooks already active in current Qmaster PID; forcing Qmaster restart to capture live foreground logs...")
+            need_restart = True
+
         if need_restart:
             warn("Restarting Qmaster on the Portal (screen will briefly go black, then show the PlayStation logo).")
             portal.restart_qmaster()
@@ -1170,6 +1184,8 @@ def cmd_clean(args):
     if r.returncode != 0:
         raise RuntimeError("portal_clear_state.py failed (rc=%d)" % r.returncode)
     portal.unblock_net()
+    log("Restarting Qmaster so cleared state takes effect immediately...")
+    portal.restart_qmaster()
     ok("Portal DWC state and RAM firewall rules cleaned; onboarding preserved.")
     return 0
 
