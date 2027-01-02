@@ -2,6 +2,13 @@
 
 All notable changes to **qRemoteLan** are documented in this file.
 
+## [v0.3.1b]
+
+### Fixed
+- **PS5 11.60 & cross-firmware Remote Play patch fix**: generalized the Remote Play protocol version check in `qremotelan.elf` so firmwares that use a different protocol version value than `13.40`/`13.60` (confirmed on `11.60`, and future-proofing older `8.00`-`10.xx` and newer `14.xx` firmwares) patch cleanly without false positives.
+
+---
+
 ## [v0.3.0b]
 
 ### Added
@@ -68,6 +75,7 @@ All notable changes to **qRemoteLan** are documented in this file.
 - PS5 payload (`ps5/main.c`, `ps5/dist/qremotelan.elf`) with local LAN dashboard (`:19100`), persistent pairing storage, and RAM-only patching.
 - Resident Portal hooks (no PC needed while playing), RAM-only OTA/LAN firewall rules, cleanup commands (`clean` / `unblock-net`), and log redaction.
 
+[v0.3.1b]: https://github.com/hydraxis0/qRemoteLan/compare/v0.3.0b...v0.3.1b
 [v0.3.0b]: https://github.com/hydraxis0/qRemoteLan/compare/v0.2.3b...v0.3.0b
 [v0.2.3b]: https://github.com/hydraxis0/qRemoteLan/compare/v0.2.2b...v0.2.3b
 [v0.2.2b]: https://github.com/hydraxis0/qRemoteLan/compare/v0.2.1b...v0.2.2b

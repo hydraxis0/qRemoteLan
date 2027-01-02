@@ -482,23 +482,26 @@ static int nvs_write_blob16(unsigned long long addr, const unsigned char in[16])
 // ------------------------------------------------------------------ gate patch
 // Multi-firmware SupportCmd gate finder:
 //   Pass 1 (mode 2): looks for 109999 (af ad 01 00) followed within 4..36 bytes by
-//     0x80fc1021 (21 10 fc 80), walking back to `cmp ..., 0x0a` + short (75/eb) or
-//     near (0f 85 / 90 e9) branch landing strictly past 0x80fc1021.
+//     0x80fc1021 (21 10 fc 80), walking back to `cmp ..., <proto_ver>` (0x05..0x20,
+//     e.g. 0x09 on PS5 11.60, 0x0a on 13.40/13.60) + short (75/eb) or near
+//     (0f 85 / 90 e9) branch landing strictly past 0x80fc1021.
 //   Pass 2 (mode 3, fallback if Pass 1 finds 0): anchors on 0x80fc1021 followed
 //     within 0..4 bytes by `ja` (0f 87 / 77), preceded by `cmp ..., imm32` where
 //     imm32 is in [50000..300000] (older/newer SupportCmd thresholds), and walks
-//     back to `cmp ..., 0x0a` + short/near branch landing past the `ja`.
+//     back to `cmp ..., <proto_ver>` + short/near branch landing past the `ja`.
 //   Aborts safely unless strictly 1 unique match is found.
-static int match_cmp0a_before(const unsigned char *buf, size_t k) {
-  if (k < 3 || buf[k - 1] != 0x0a) return 0;
-  // cmp r32, 0x0a (83 f8..ff 0a, optional REX prefix before 83)
+static int match_cmp_ver_before(const unsigned char *buf, size_t k) {
+  if (k < 3) return 0;
+  unsigned char ver = buf[k - 1];
+  if (ver < 0x05 || ver > 0x20) return 0;
+  // cmp r32, imm8 (83 f8..ff imm8, optional REX prefix before 83)
   if (buf[k - 3] == 0x83 && (buf[k - 2] & 0xf8) == 0xf8) return 1;
-  // cmp dword [reg], 0x0a
+  // cmp dword [reg], imm8
   if (buf[k - 3] == 0x83 && (buf[k - 2] & 0x38) == 0x38 && (buf[k - 2] & 0xc0) == 0x00 &&
       (buf[k - 2] & 0x07) != 0x04 && (buf[k - 2] & 0x07) != 0x05) return 1;
-  // cmp dword [reg+disp8], 0x0a
+  // cmp dword [reg+disp8], imm8
   if (k >= 4 && buf[k - 4] == 0x83 && (buf[k - 3] & 0x38) == 0x38 && (buf[k - 3] & 0xc0) == 0x40) return 1;
-  // cmp dword [reg+disp32], 0x0a
+  // cmp dword [reg+disp32], imm8
   if (k >= 7 && buf[k - 7] == 0x83 && (buf[k - 6] & 0x38) == 0x38 && (buf[k - 6] & 0xc0) == 0x80) return 1;
   return 0;
 }
@@ -511,7 +514,7 @@ static int try_match_branch_before(const unsigned char *buf, size_t len, size_t 
   if (k_min < 3) k_min = 3;
   if (search_hi < 4) return 0;
   for (size_t k = search_hi - 2; k >= k_min; k--) {
-    if (!match_cmp0a_before(buf, k)) {
+    if (!match_cmp_ver_before(buf, k)) {
       if (k == k_min) break;
       continue;
     }

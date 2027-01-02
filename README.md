@@ -99,7 +99,10 @@ python3 qremotelan.py unblock-net             # Remove RAM iptables rules live (
 
 ## Changelog
 
-### **v0.3.0b** *(Latest)*
+### **v0.3.1b** *(Latest)*
+- **PS5 11.60 & multi-firmware patch fix**: generalized the Remote Play protocol version check in `qremotelan.elf` so `11.60` (and other firmwares across `8.00 - 14.xx` using different protocol version constants) patch cleanly out of the box.
+
+### **v0.3.0b**
 - **PS5 native UX & offline Web UI**: native PS5 notification with LAN IP, automatic PS5 Web Browser launch with an `Auto-open on launch` toggle (`--no-browser` for autoloaders), redesigned TV/mobile dashboard with a scannable repo QR code, and standalone `qremotelan.elf` in the release assets.
 - **Broader PS5 compatibility & diagnostics**: generalized fallback scan in `qremotelan.elf` plus a read-only `/diag` endpoint for faster firmware support, offline initialization fix on Portal `6.0.0`/`7.3.0`, and detailed connection error logs under `--keep-hooks`.
 - **Reliability fixes**: support for Portals never signed in to PSN, improved PS5 pairing slot and console discovery reliability, atomic Portal settings updates, and cleaner `clean` / `--keep-hooks` restarts.
