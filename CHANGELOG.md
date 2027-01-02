@@ -2,6 +2,13 @@
 
 All notable changes to **qRemoteLan** are documented in this file.
 
+## [v0.3.3b]
+
+### Fixed
+- **PS5 fresh-slot `CE-108262-9` / `RP_CORE_ERROR_LOGIN` fix**: `qremotelan.elf` now populates and automatically heals the local PS5 user ID inside newly created Remote Play pairing slots (preserving existing valid slots untouched). Fixes consoles that had never paired a Remote Play client in that slot crashing with `CE-108262-9` / `RP_CORE_ERROR_LOGIN` right when starting the stream.
+
+---
+
 ## [v0.3.2b]
 
 ### Fixed
@@ -82,6 +89,7 @@ All notable changes to **qRemoteLan** are documented in this file.
 - PS5 payload (`ps5/main.c`, `ps5/dist/qremotelan.elf`) with local LAN dashboard (`:19100`), persistent pairing storage, and RAM-only patching.
 - Resident Portal hooks (no PC needed while playing), RAM-only OTA/LAN firewall rules, cleanup commands (`clean` / `unblock-net`), and log redaction.
 
+[v0.3.3b]: https://github.com/hydraxis0/qRemoteLan/compare/v0.3.2b...v0.3.3b
 [v0.3.2b]: https://github.com/hydraxis0/qRemoteLan/compare/v0.3.1b...v0.3.2b
 [v0.3.1b]: https://github.com/hydraxis0/qRemoteLan/compare/v0.3.0b...v0.3.1b
 [v0.3.0b]: https://github.com/hydraxis0/qRemoteLan/compare/v0.2.3b...v0.3.0b

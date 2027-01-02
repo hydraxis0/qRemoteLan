@@ -13,6 +13,7 @@
 //   2. Writes the Portal's DWC registration into the PS5 Remote Play registration
 //      store via PS5 syscall 0x214 (persistent across reboots):
 //          slot base = 0x41000000 + (slot << 16)
+//            +0x100  dword  SceUserServiceUserId (active local PS5 user)
 //            +0x200  dword  registkey (e.g. 0xa1b2c3d4)
 //            +0x300  16 B   RP-Key (from the Portal's data.bin)
 //            +0x400  dword  client type = 7 (DWC)
@@ -46,6 +47,7 @@
 #define _GNU_SOURCE
 #include <arpa/inet.h>
 #include <ctype.h>
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <net/if.h>
@@ -86,6 +88,7 @@ static const unsigned char GATE_ORIG_1340[6]  = {0x75, 0x1f, 0x83, 0xbb, 0x58, 0
 static const unsigned char GATE_PATCH_1340[6] = {0xeb, 0x1f, 0x90, 0x90, 0x90, 0x90};
 
 #define NVS_BANK 0x41000000ULL
+#define NVS_OFF_UID  0x100ULL   // dword SceUserServiceUserId
 #define NVS_OFF_KEY  0x200ULL   // dword registkey
 #define NVS_OFF_RPK  0x300ULL   // 16 B  RP-Key
 #define NVS_OFF_TYPE 0x400ULL   // dword client type (7 = DWC)
@@ -95,6 +98,7 @@ static const unsigned char GATE_PATCH_1340[6] = {0xeb, 0x1f, 0x90, 0x90, 0x90, 0
 static FILE *g_log;
 static int g_open_browser = 1;
 static unsigned short g_port = EN_PORT_DEFAULT;
+static int g_user_svc_inited = 0;
 
 typedef struct {
   char pad[45];
@@ -103,7 +107,20 @@ typedef struct {
 
 extern int sceKernelSendNotificationRequest(int device, ps5_notify_req_t *req, size_t size, int unused);
 extern int sceUserServiceInitialize(void *param);
+extern int sceUserServiceGetForegroundUser(int32_t *userId);
+extern int sceUserServiceGetInitialUser(int32_t *userId);
+extern int sceUserServiceGetLoginUserIdList(int32_t *userIdList);
 extern int sceSystemServiceLaunchWebBrowser(const char *uri, void *param);
+
+static int ensure_user_service_init(void) {
+  if (g_user_svc_inited) return 0;
+  int rc = sceUserServiceInitialize(NULL);
+  if (rc == 0 || (unsigned)rc == 0x80960003u) {
+    g_user_svc_inited = 1;
+    return 0;
+  }
+  return rc;
+}
 
 static void logmsg(const char *fmt, ...) {
   if (!g_log) return;
@@ -158,7 +175,7 @@ static void get_local_ipv4(char *out, size_t outsz) {
 static void launch_browser_now(unsigned short port) {
   char url[96];
   snprintf(url, sizeof(url), "http://127.0.0.1:%u/", (unsigned)port);
-  int urc = sceUserServiceInitialize(NULL);
+  int urc = ensure_user_service_init();
   int rc = sceSystemServiceLaunchWebBrowser(url, NULL);
   logmsg("browser: user_init=0x%x launch %s rc=0x%x\n", (unsigned)urc, url, (unsigned)rc);
 }
@@ -824,23 +841,108 @@ static int undo_patch(void) {
 struct nvs_state {
   int slot;            // 1..32 (0 = none/bad)
   int found;           // read ok
+  uint32_t uid;        // +0x100 (SceUserServiceUserId)
   uint32_t key;        // +0x200
   uint32_t type;       // +0x400
   unsigned char rpkey[16]; // +0x300
   int read_ok;
 };
+static int uid_valid(uint32_t u) {
+  return u != 0u && u != 0xffffffffu;
+}
 static int read_slot(int slot, struct nvs_state *st) {
   memset(st, 0, sizeof(*st));
   st->slot = slot;
+  st->uid = 0xffffffffu;
   uint64_t base = NVS_BANK + ((uint64_t)slot << 16);
-  uint32_t k = 0, t = 0;
+  uint32_t u = 0xffffffffu, k = 0, t = 0;
   unsigned char rp[16] = {0};
   if (nvs_read_dword(NVS_BANK + NVS_OFF_KEY + ((uint64_t)slot << 16), &k) != 0) return -1;
   if (nvs_read_dword(NVS_BANK + NVS_OFF_TYPE + ((uint64_t)slot << 16), &t) != 0) return -1;
   if (nvs_read_blob16(NVS_BANK + NVS_OFF_RPK + ((uint64_t)slot << 16), rp) != 0) return -1;
+  nvs_read_dword(NVS_BANK + NVS_OFF_UID + ((uint64_t)slot << 16), &u);
   (void)base;
-  st->key = k; st->type = t; memcpy(st->rpkey, rp, 16);
+  st->uid = u; st->key = k; st->type = t; memcpy(st->rpkey, rp, 16);
   st->found = 1; st->read_ok = 1;
+  return 0;
+}
+static int resolve_uid_from_user_home(uint32_t *out) {
+  DIR *d = opendir("/user/home");
+  if (!d) return -1;
+  uint32_t best = 0;
+  struct dirent *de;
+  while ((de = readdir(d)) != NULL) {
+    const char *nm = de->d_name;
+    if (strlen(nm) != 8) continue;
+    int ok = 1;
+    for (int i = 0; i < 8; i++) if (hexval((unsigned char)nm[i]) < 0) { ok = 0; break; }
+    if (!ok) continue;
+    uint32_t v = (uint32_t)strtoul(nm, NULL, 16);
+    if (!uid_valid(v)) continue;
+    if (!best || (best < 0x10000000u && v >= 0x10000000u)) best = v;
+  }
+  closedir(d);
+  if (!best) return -1;
+  *out = best;
+  return 0;
+}
+static int resolve_ps5_user_id(uint32_t *out, const char **src_out) {
+  ensure_user_service_init();
+  int32_t u = -1;
+  if (sceUserServiceGetForegroundUser(&u) == 0 && uid_valid((uint32_t)u)) {
+    *out = (uint32_t)u;
+    if (src_out) *src_out = "foreground";
+    return 0;
+  }
+  u = -1;
+  if (sceUserServiceGetInitialUser(&u) == 0 && uid_valid((uint32_t)u)) {
+    *out = (uint32_t)u;
+    if (src_out) *src_out = "initial";
+    return 0;
+  }
+  int32_t list[16];
+  for (int i = 0; i < 16; i++) list[i] = -1;
+  if (sceUserServiceGetLoginUserIdList(list) == 0) {
+    for (int i = 0; i < 16; i++) {
+      if (uid_valid((uint32_t)list[i])) {
+        *out = (uint32_t)list[i];
+        if (src_out) *src_out = "login_list";
+        return 0;
+      }
+    }
+  }
+  for (int s = 1; s <= NVS_SLOTS; s++) {
+    uint32_t su = 0xffffffffu;
+    if (nvs_read_dword(NVS_BANK + NVS_OFF_UID + ((uint64_t)s << 16), &su) == 0 && uid_valid(su)) {
+      *out = su;
+      if (src_out) *src_out = "nvs_other";
+      return 0;
+    }
+  }
+  uint32_t hu = 0;
+  if (resolve_uid_from_user_home(&hu) == 0) {
+    *out = hu;
+    if (src_out) *src_out = "user_home";
+    return 0;
+  }
+  return -1;
+}
+static int heal_slot_uid(int slot) {
+  if (slot < 1 || slot > NVS_SLOTS) return -1;
+  uint64_t sb = NVS_BANK + ((uint64_t)slot << 16);
+  uint32_t cur = 0xffffffffu;
+  if (nvs_read_dword(sb + NVS_OFF_UID, &cur) == 0 && uid_valid(cur)) return 0;
+  uint32_t uid = 0;
+  const char *src = "none";
+  if (resolve_ps5_user_id(&uid, &src) != 0) {
+    logmsg("nvs: slot %d user_id missing and could not resolve active PS5 user\n", slot);
+    return -1;
+  }
+  if (nvs_write_dword(sb + NVS_OFF_UID, uid) != 0) {
+    logmsg("nvs: slot %d failed to write user_id=0x%08x\n", slot, uid);
+    return -1;
+  }
+  logmsg("nvs: slot %d user_id=0x%08x (src=%s)\n", slot, uid, src);
   return 0;
 }
 // Returns slot (1..32) with valid type==7 if any; otherwise first empty slot
@@ -891,7 +993,7 @@ static int parse_rpkey(const char *in, unsigned char out[16]) {
   return 0;
 }
 
-// Write key/rpkey/type into slot. If slot<=0, auto-detect. Returns slot or -1.
+// Write uid/key/rpkey/type into slot. If slot<=0, auto-detect. Returns slot or -1.
 static int apply_nvs(uint32_t registkey, const unsigned char rpkey[16], int slot_req) {
   int slot = slot_req;
   if (slot <= 0) {
@@ -901,11 +1003,17 @@ static int apply_nvs(uint32_t registkey, const unsigned char rpkey[16], int slot
   }
   if (slot < 1 || slot > NVS_SLOTS) return -1;
   uint64_t sb = NVS_BANK + ((uint64_t)slot << 16);
+  heal_slot_uid(slot);
   if (nvs_write_dword(sb + NVS_OFF_KEY, registkey) != 0) return -1;
   if (nvs_write_blob16(sb + NVS_OFF_RPK, rpkey) != 0) return -1;
   if (nvs_write_dword(sb + NVS_OFF_TYPE, 7) != 0) return -1;
   logmsg("nvs: slot %d key=0x%08x rpkey=%02x%02x.. type=7\n", slot, registkey, rpkey[0], rpkey[1]);
   return slot;
+}
+static void heal_existing_dwc_slot_uid(void) {
+  int existing = 0;
+  int slot = detect_dwc_slot(&existing);
+  if (slot > 0 && existing) heal_slot_uid(slot);
 }
 
 // ------------------------------------------------------------------ console identity (DDP + fallbacks)
@@ -1173,6 +1281,7 @@ static int ensure_dwc_keys(uint32_t *key, unsigned char rpkey[16], int *slot_out
   int slot = detect_dwc_slot(&existing);
   struct nvs_state st;
   if (slot > 0 && existing && read_slot(slot, &st) == 0 && st.type == 7) {
+    heal_slot_uid(slot);
     *key = st.key;
     memcpy(rpkey, st.rpkey, 16);
     if (slot_out) *slot_out = slot;
@@ -1202,8 +1311,8 @@ static void add_status_json(struct sbuf *b) {
   int slot = detect_dwc_slot(&existing);
   struct nvs_state st;
   if (slot > 0 && read_slot(slot, &st) == 0) {
-    sb_addf(b, ",\"slot\":%d,\"slot_dwc\":%s,\"registkey\":\"0x%08x\",\"type\":%u,\"rpkey\":\"",
-            slot, existing ? "true" : "false", st.key, st.type);
+    sb_addf(b, ",\"slot\":%d,\"slot_dwc\":%s,\"user_id\":\"0x%08x\",\"registkey\":\"0x%08x\",\"type\":%u,\"rpkey\":\"",
+            slot, existing ? "true" : "false", st.uid, st.key, st.type);
     sb_add_hex(b, st.rpkey, 16);
     sb_addf(b, "\"");
   } else {
@@ -1350,6 +1459,7 @@ static void handle_apply(int fd, struct sbuf *b, const char *q) {
 static void handle_patch(int fd, struct sbuf *b) {
   int was = 0;
   int rc = apply_patch(&was);
+  heal_existing_dwc_slot_uid();
   struct patch_state ps;
   get_patch_state(&ps);
   sb_addf(b, "{\"ok\":%s,\"patched\":%s,\"already\":%s,\"rc\":%d,\"pid\":%d,\"base\":\"0x%llx\"",
@@ -1593,6 +1703,7 @@ int main(int argc, char **argv) {
   int pr = apply_patch(&was);
   if (pr != 0) logmsg("startup patch rc=%d\n", pr);
   auto_config();
+  heal_existing_dwc_slot_uid();
   if (cli_no_browser) g_open_browser = 0;
 
   char lan_ip[INET_ADDRSTRLEN] = {0};

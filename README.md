@@ -99,7 +99,10 @@ python3 qremotelan.py unblock-net             # Remove RAM iptables rules live (
 
 ## Changelog
 
-### **v0.3.2b** *(Latest)*
+### **v0.3.3b** *(Latest)*
+- **PS5 fresh-slot stream login fix (`CE-108262-9` / `RP_CORE_ERROR_LOGIN`)**: `qremotelan.elf` now sets and automatically repairs the local PS5 user ID on fresh Remote Play pairing slots, fixing crashes right when starting the stream on consoles without a prior pairing in that slot.
+
+### **v0.3.2b**
 - **PS5 14.10 - 14.42 startup & `elfldr-ps5` compatibility**: rebuilt `qremotelan.elf` with updated `ps5-payload-sdk` (`14.10`-`14.42` runtime support) and standard SYSV ELF ABI (`EI_OSABI=0x00`, no `BIND_NOW`) for drop-in `elfldr-ps5` / Payload Manager compatibility.
 
 ### **v0.3.1b**
