@@ -99,7 +99,10 @@ python3 qremotelan.py unblock-net             # Remove RAM iptables rules live (
 
 ## Changelog
 
-### **v0.3.1b** *(Latest)*
+### **v0.3.2b** *(Latest)*
+- **PS5 14.10 - 14.42 startup & `elfldr-ps5` compatibility**: rebuilt `qremotelan.elf` with updated `ps5-payload-sdk` (`14.10`-`14.42` runtime support) and standard SYSV ELF ABI (`EI_OSABI=0x00`, no `BIND_NOW`) for drop-in `elfldr-ps5` / Payload Manager compatibility.
+
+### **v0.3.1b**
 - **PS5 11.60 & multi-firmware patch fix**: generalized the Remote Play protocol version check in `qremotelan.elf` so `11.60` (and other firmwares across `8.00 - 14.xx` using different protocol version constants) patch cleanly out of the box.
 
 ### **v0.3.0b**

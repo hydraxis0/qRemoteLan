@@ -2,6 +2,13 @@
 
 All notable changes to **qRemoteLan** are documented in this file.
 
+## [v0.3.2b]
+
+### Fixed
+- **PS5 14.10 - 14.42 startup & `elfldr-ps5` compatibility**: rebuilt `qremotelan.elf` against updated `ps5-payload-sdk` (`v0.50` + `14.10`-`14.42` CRT support) to fix immediate startup crashes on PS5 `14.10+`, and forced standard SYSV ELF ABI (`EI_OSABI=0x00`) without `BIND_NOW` so `elfldr-ps5` and Payload Manager accept the payload out of the box.
+
+---
+
 ## [v0.3.1b]
 
 ### Fixed
@@ -75,6 +82,7 @@ All notable changes to **qRemoteLan** are documented in this file.
 - PS5 payload (`ps5/main.c`, `ps5/dist/qremotelan.elf`) with local LAN dashboard (`:19100`), persistent pairing storage, and RAM-only patching.
 - Resident Portal hooks (no PC needed while playing), RAM-only OTA/LAN firewall rules, cleanup commands (`clean` / `unblock-net`), and log redaction.
 
+[v0.3.2b]: https://github.com/hydraxis0/qRemoteLan/compare/v0.3.1b...v0.3.2b
 [v0.3.1b]: https://github.com/hydraxis0/qRemoteLan/compare/v0.3.0b...v0.3.1b
 [v0.3.0b]: https://github.com/hydraxis0/qRemoteLan/compare/v0.2.3b...v0.3.0b
 [v0.2.3b]: https://github.com/hydraxis0/qRemoteLan/compare/v0.2.2b...v0.2.3b
